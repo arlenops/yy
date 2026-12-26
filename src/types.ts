@@ -47,6 +47,8 @@ export interface ChatMessage {
   createdAt: number;
   error?: string;
   isStreaming?: boolean;
+  thinkingStartedAt?: number;
+  thinkingDurationMs?: number;
 }
 
 export interface Conversation {

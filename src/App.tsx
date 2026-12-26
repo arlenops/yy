@@ -73,6 +73,18 @@ import { ImageLightbox } from "./components/ImageLightbox";
 
 const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.userAgent);
 
+function takeSafeChunk(str: string, maxUnits: number): { head: string; tail: string } {
+  if (!str) return { head: "", tail: "" };
+  const cps = Array.from(str);
+  if (cps.length <= maxUnits) {
+    return { head: str, tail: "" };
+  }
+  return {
+    head: cps.slice(0, maxUnits).join(""),
+    tail: cps.slice(maxUnits).join(""),
+  };
+}
+
 function buildOpenAIMessages(
   history: ChatMessage[],
   systemPrompt: string,
@@ -152,9 +164,32 @@ export default function App() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const messagesScrollRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef(true);
   const streamTargetRef = useRef<{ requestId: string; convId: string; msgId: string } | null>(null);
+  const streamQueueRef = useRef<{
+    pendingDelta: string;
+    pendingReasoning: string;
+    finished: boolean;
+    rafId: number | null;
+  }>({
+    pendingDelta: "",
+    pendingReasoning: "",
+    finished: false,
+    rafId: null,
+  });
   const lastBalanceFetchRef = useRef(0);
+
+  const resetStreamQueue = useCallback(() => {
+    const q = streamQueueRef.current;
+    if (q.rafId !== null) {
+      window.cancelAnimationFrame(q.rafId);
+      q.rafId = null;
+    }
+    q.pendingDelta = "";
+    q.pendingReasoning = "";
+    q.finished = false;
+  }, []);
 
   const showToast = useCallback((text: string, kind: "info" | "error" | "ok" = "info") => {
     setToast({ text, kind });
@@ -287,45 +322,109 @@ export default function App() {
     };
   }, [auth.authenticated, refreshBalance]);
 
-  // Streaming event listener
+  // Streaming event listener with adaptive 60fps typewriter drain
   useEffect(() => {
+    const scheduleDrain = () => {
+      const q = streamQueueRef.current;
+      if (q.rafId !== null) return;
+
+      const step = () => {
+        q.rafId = null;
+        const target = streamTargetRef.current;
+        if (!target) {
+          q.pendingDelta = "";
+          q.pendingReasoning = "";
+          q.finished = false;
+          return;
+        }
+
+        let rSlice = "";
+        if (q.pendingReasoning) {
+          const rLen = Array.from(q.pendingReasoning).length;
+          const rStep = Math.max(3, Math.ceil(rLen / 5));
+          const { head, tail } = takeSafeChunk(q.pendingReasoning, rStep);
+          rSlice = head;
+          q.pendingReasoning = tail;
+        }
+
+        let dSlice = "";
+        if (q.pendingDelta) {
+          const dLen = Array.from(q.pendingDelta).length;
+          // 短包/突发响应按 1~2 字符丝滑吐字，长文积压时自适应加速保持零滞后
+          const dStep = dLen <= 36 ? 1 : Math.max(2, Math.ceil(dLen / 8));
+          const { head, tail } = takeSafeChunk(q.pendingDelta, dStep);
+          dSlice = head;
+          q.pendingDelta = tail;
+        }
+
+        const shouldFinish = q.finished && !q.pendingDelta && !q.pendingReasoning;
+
+        if (rSlice || dSlice || shouldFinish) {
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.id !== target.convId
+                ? c
+                : {
+                    ...c,
+                    updatedAt: Date.now(),
+                    messages: c.messages.map((m) => {
+                      if (m.id !== target.msgId) return m;
+                      const nextContent = dSlice ? m.content + dSlice : m.content;
+                      const nextReasoning = rSlice ? (m.reasoning || "") + rSlice : m.reasoning;
+                      let nextDuration = m.thinkingDurationMs;
+                      if (
+                        dSlice &&
+                        !m.content &&
+                        !nextDuration &&
+                        m.thinkingStartedAt
+                      ) {
+                        nextDuration = Math.max(0, Date.now() - m.thinkingStartedAt);
+                      }
+                      if (shouldFinish && !nextDuration && m.thinkingStartedAt) {
+                        nextDuration = Math.max(0, Date.now() - m.thinkingStartedAt);
+                      }
+                      return {
+                        ...m,
+                        content: nextContent,
+                        reasoning: nextReasoning,
+                        thinkingDurationMs: nextDuration,
+                        isStreaming: shouldFinish ? false : m.isStreaming,
+                      };
+                    }),
+                  },
+            ),
+          );
+        }
+
+        if (shouldFinish) {
+          q.finished = false;
+          streamTargetRef.current = null;
+          setActiveRequestId(null);
+          setGeneratingConvId(null);
+          return;
+        }
+
+        if (q.pendingDelta || q.pendingReasoning || q.finished) {
+          q.rafId = window.requestAnimationFrame(step);
+        }
+      };
+
+      q.rafId = window.requestAnimationFrame(step);
+    };
+
     let unlisten: (() => void) | null = null;
     void onStreamEvent((evt) => {
       const target = streamTargetRef.current;
       if (!target || target.requestId !== evt.requestId) return;
 
       if (evt.kind === "delta" && evt.text) {
-        setConversations((prev) =>
-          prev.map((c) =>
-            c.id !== target.convId
-              ? c
-              : {
-                  ...c,
-                  updatedAt: Date.now(),
-                  messages: c.messages.map((m) =>
-                    m.id === target.msgId
-                      ? { ...m, content: m.content + evt.text }
-                      : m,
-                  ),
-                },
-          ),
-        );
+        streamQueueRef.current.pendingDelta += evt.text;
+        scheduleDrain();
       } else if (evt.kind === "reasoning" && evt.text) {
-        setConversations((prev) =>
-          prev.map((c) =>
-            c.id !== target.convId
-              ? c
-              : {
-                  ...c,
-                  messages: c.messages.map((m) =>
-                    m.id === target.msgId
-                      ? { ...m, reasoning: (m.reasoning || "") + evt.text }
-                      : m,
-                  ),
-                },
-          ),
-        );
+        streamQueueRef.current.pendingReasoning += evt.text;
+        scheduleDrain();
       } else if (evt.kind === "error") {
+        resetStreamQueue();
         setConversations((prev) =>
           prev.map((c) =>
             c.id !== target.convId
@@ -344,29 +443,17 @@ export default function App() {
         setActiveRequestId(null);
         setGeneratingConvId(null);
       } else if (evt.kind === "done") {
-        setConversations((prev) =>
-          prev.map((c) =>
-            c.id !== target.convId
-              ? c
-              : {
-                  ...c,
-                  messages: c.messages.map((m) =>
-                    m.id === target.msgId ? { ...m, isStreaming: false } : m,
-                  ),
-                },
-          ),
-        );
-        streamTargetRef.current = null;
-        setActiveRequestId(null);
-        setGeneratingConvId(null);
+        streamQueueRef.current.finished = true;
+        scheduleDrain();
       }
     }).then((fn) => {
       unlisten = fn;
     });
     return () => {
       unlisten?.();
+      resetStreamQueue();
     };
-  }, []);
+  }, [resetStreamQueue]);
 
   const handleNewChat = useCallback(() => {
     setActiveConvId(null);
@@ -395,10 +482,13 @@ export default function App() {
     [activeConvId, conversations],
   );
 
-  // Auto-scroll to bottom while active chat updates
+  // Smooth jitter-free auto-scroll only when user is near bottom
+  const lastMsg = activeConv?.messages[activeConv.messages.length - 1];
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [activeConv?.messages.length, activeConv?.messages[activeConv.messages.length - 1]?.content]);
+    const el = messagesScrollRef.current;
+    if (!el || !isNearBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [activeConv?.id, activeConv?.messages.length, lastMsg?.content, lastMsg?.reasoning, lastMsg?.images?.length]);
 
   // Auto-resize textarea
   useEffect(() => {
@@ -499,15 +589,18 @@ export default function App() {
       refAttachments: Attachment[],
     ) => {
       const assistantMsgId = createId("msg");
+      const now = Date.now();
       const assistantPlaceholder: ChatMessage = {
         id: assistantMsgId,
         role: "assistant",
         content: "",
         model: modelId,
         kind: turnKind,
-        createdAt: Date.now(),
+        createdAt: now,
         isStreaming: true,
+        thinkingStartedAt: now,
       };
+      isNearBottomRef.current = true;
       setConversations((prev) =>
         prev.map((c) =>
           c.id === convId
@@ -582,6 +675,7 @@ export default function App() {
       }
 
       const requestId = createId("req");
+      resetStreamQueue();
       streamTargetRef.current = { requestId, convId, msgId: assistantMsgId };
       setActiveRequestId(requestId);
       try {
@@ -675,6 +769,7 @@ export default function App() {
   const handleStop = async () => {
     const reqId = activeRequestId;
     const target = streamTargetRef.current;
+    resetStreamQueue();
     streamTargetRef.current = null;
     setActiveRequestId(null);
     setGeneratingConvId(null);
@@ -1087,7 +1182,14 @@ export default function App() {
               </div>
             </div>
           ) : (
-            <div className="yc-messages-scroll">
+            <div
+              className="yc-messages-scroll"
+              ref={messagesScrollRef}
+              onScroll={(e) => {
+                const el = e.currentTarget;
+                isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+              }}
+            >
               <div className="yc-messages-inner">
                 {activeConv.messages.map((msg, idx) => (
                   <MessageItem
@@ -1103,7 +1205,6 @@ export default function App() {
                     onRegenerate={() => void handleRegenerate(activeConv.id, idx)}
                   />
                 ))}
-                <div ref={messagesEndRef} />
               </div>
             </div>
           )}

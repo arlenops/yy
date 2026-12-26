@@ -12,6 +12,13 @@
   --yc-bg-code: #0f0f11;
   --yc-border: rgba(255, 255, 255, 0.09);
   --yc-border-strong: rgba(255, 255, 255, 0.16);
+  --yc-focus-border: rgba(255, 255, 255, 0.24);
+  --yc-shimmer-grad: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.34) 0%,
+    rgba(255, 255, 255, 0.96) 50%,
+    rgba(255, 255, 255, 0.34) 100%
+  );
   --yc-text: #ececec;
   --yc-text-muted: #a1a1aa;
   --yc-text-faint: #71717a;
@@ -39,6 +46,13 @@
   --yc-bg-code: #18181b;
   --yc-border: rgba(15, 23, 42, 0.09);
   --yc-border-strong: rgba(15, 23, 42, 0.16);
+  --yc-focus-border: rgba(15, 23, 42, 0.26);
+  --yc-shimmer-grad: linear-gradient(
+    90deg,
+    rgba(24, 24, 27, 0.38) 0%,
+    rgba(24, 24, 27, 0.92) 50%,
+    rgba(24, 24, 27, 0.38) 100%
+  );
   --yc-text: #18181b;
   --yc-text-muted: #52525b;
   --yc-text-faint: #71717a;
@@ -892,68 +906,121 @@ textarea {
   color: var(--yc-text-muted);
 }
 
-.yc-assistant-avatar {
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-  border: 1px solid var(--yc-border);
-  background: var(--yc-bg-elevated);
-  padding: 4px;
-  flex-shrink: 0;
-  margin-top: 2px;
-}
-
-.yc-assistant-avatar img {
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-}
-
 .yc-assistant-body {
   flex: 1;
   min-width: 0;
   font-size: var(--yc-msg-font-size);
-  line-height: 1.68;
+  line-height: 1.7;
+  color: var(--yc-text);
 }
 
-.yc-reasoning-box {
-  margin-bottom: 8px;
-  border: 1px solid var(--yc-border);
-  border-radius: 10px;
-  background: var(--yc-bg-elevated);
-  overflow: hidden;
+/* Codex-style minimalist shimmer thinking indicator */
+.yc-codex-thought {
+  margin-bottom: 6px;
 }
 
-.yc-reasoning-toggle {
-  width: 100%;
+.yc-codex-thinking-row {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  font-size: 13.5px;
+  font-weight: 450;
+  letter-spacing: 0.01em;
+}
+
+.yc-codex-shimmer {
+  display: inline-block;
+  color: transparent;
+  background-image: var(--yc-shimmer-grad);
+  background-size: 220% 100%;
+  background-repeat: no-repeat;
+  -webkit-background-clip: text;
+  background-clip: text;
+  animation: yc-shimmer 1.8s linear infinite;
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes yc-shimmer {
+  0% {
+    background-position: 160% 50%;
+  }
+  100% {
+    background-position: -60% 50%;
+  }
+}
+
+.yc-codex-thought-toggle {
   border: 0;
   background: transparent;
   color: var(--yc-text-muted);
-  font-size: 12px;
-  padding: 7px 10px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  cursor: pointer;
-}
-
-.yc-reasoning-content {
-  padding: 0 12px 10px;
-  font-size: 12.5px;
-  color: var(--yc-text-muted);
-  white-space: pre-wrap;
-  line-height: 1.55;
-  border-top: 1px solid var(--yc-border);
-  padding-top: 8px;
-}
-
-.yc-thinking-line {
+  font-size: 13px;
+  font-weight: 450;
+  padding: 2px 0;
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  font-size: 13.5px;
+  gap: 4px;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+
+.yc-codex-thought-toggle.is-done {
+  color: var(--yc-text-faint);
+}
+
+.yc-codex-thought-toggle:hover {
+  color: var(--yc-text);
+}
+
+.yc-codex-thought-done-label {
+  font-size: 12.5px;
+  color: var(--yc-text-faint);
+  padding: 1px 0 3px;
+  font-variant-numeric: tabular-nums;
+}
+
+.yc-codex-chevron {
+  transition: transform 0.16s ease;
+  opacity: 0.72;
+}
+
+.yc-codex-chevron.is-open {
+  transform: rotate(90deg);
+}
+
+.yc-codex-thought-body {
+  margin: 5px 0 8px 2px;
+  padding: 2px 0 2px 12px;
+  border-left: 1.5px solid var(--yc-border-strong);
+  font-size: 13px;
+  line-height: 1.6;
   color: var(--yc-text-muted);
-  padding: 4px 0;
+  white-space: pre-wrap;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.yc-markdown.is-streaming > p:last-of-type {
+  display: inline;
+}
+
+.yc-stream-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-left: 5px;
+  vertical-align: 1px;
+  border-radius: 999px;
+  background: var(--yc-text-muted);
+  animation: yc-cursor-fade 0.9s ease-in-out infinite;
+}
+
+@keyframes yc-cursor-fade {
+  0%, 100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 0.95;
+  }
 }
 
 .yc-msg-error {
@@ -1154,7 +1221,8 @@ textarea {
 }
 
 .yc-composer:focus-within {
-  border-color: var(--yc-accent);
+  border-color: var(--yc-focus-border);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.14);
 }
 
 .yc-att-preview-row {

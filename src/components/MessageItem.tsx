@@ -1,16 +1,13 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
-  Brain,
   Check,
-  ChevronDown,
   ChevronRight,
   Copy,
   Download,
   FileText,
   RotateCcw,
-  Sparkles,
 } from "lucide-react";
 import type { ChatMessage } from "../types";
 
@@ -69,6 +66,22 @@ export function MessageItem({
 }: MessageItemProps) {
   const [copied, setCopied] = useState(false);
   const [reasoningOpen, setReasoningOpen] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
+
+  const isWaitingForContent = Boolean(
+    message.isStreaming && !message.content && !message.error && !(message.images?.length),
+  );
+
+  useEffect(() => {
+    if (!isWaitingForContent) return;
+    const start = message.thinkingStartedAt || message.createdAt || Date.now();
+    const tick = () => {
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - start) / 1000)));
+    };
+    tick();
+    const timer = window.setInterval(tick, 250);
+    return () => window.clearInterval(timer);
+  }, [isWaitingForContent, message.createdAt, message.thinkingStartedAt]);
 
   const handleCopyText = async () => {
     const text = message.content || "";
@@ -112,24 +125,80 @@ export function MessageItem({
     );
   }
 
+  const hasReasoning = Boolean(message.reasoning && message.reasoning.trim().length > 0);
+  const thoughtSeconds = message.thinkingDurationMs
+    ? Math.max(1, Math.round(message.thinkingDurationMs / 1000))
+    : 0;
+  const showCompletedThoughtLine =
+    !isWaitingForContent && (hasReasoning || (message.kind !== "image" && thoughtSeconds >= 1));
+
+  const shimmerLabel =
+    message.kind === "image"
+      ? elapsedSec >= 1
+        ? `正在生成图片 · ${elapsedSec}s`
+        : "正在生成图片…"
+      : elapsedSec >= 1
+        ? `正在思考 · ${elapsedSec}s`
+        : "正在思考…";
+
   return (
     <div className="yc-msg-row is-assistant">
-      <div className="yc-assistant-avatar" aria-hidden>
-        <img src="/app-icon.png" alt="" />
-      </div>
       <div className="yc-assistant-body">
-        {message.reasoning && (
-          <div className="yc-reasoning-box">
-            <button
-              type="button"
-              className="yc-reasoning-toggle"
-              onClick={() => setReasoningOpen((v) => !v)}
-            >
-              <Brain size={13} />
-              <span>{message.isStreaming && !message.content ? "正在深度思考…" : "思考过程"}</span>
-              {reasoningOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-            </button>
-            {reasoningOpen && <div className="yc-reasoning-content">{message.reasoning}</div>}
+        {isWaitingForContent && (
+          <div className="yc-codex-thought">
+            {hasReasoning ? (
+              <>
+                <button
+                  type="button"
+                  className="yc-codex-thought-toggle"
+                  onClick={() => setReasoningOpen((v) => !v)}
+                  aria-expanded={!reasoningOpen}
+                >
+                  <span className="yc-codex-shimmer">{shimmerLabel}</span>
+                  <ChevronRight
+                    size={13}
+                    className={`yc-codex-chevron${!reasoningOpen ? " is-open" : ""}`}
+                  />
+                </button>
+                {!reasoningOpen && (
+                  <div className="yc-codex-thought-body">{message.reasoning}</div>
+                )}
+              </>
+            ) : (
+              <div className="yc-codex-thinking-row">
+                <span className="yc-codex-shimmer">{shimmerLabel}</span>
+              </div>
+            )}
+          </div>
+        )}
+
+        {showCompletedThoughtLine && (
+          <div className="yc-codex-thought">
+            {hasReasoning ? (
+              <>
+                <button
+                  type="button"
+                  className="yc-codex-thought-toggle is-done"
+                  onClick={() => setReasoningOpen((v) => !v)}
+                  aria-expanded={reasoningOpen}
+                >
+                  <span>
+                    {thoughtSeconds >= 1 ? `已思考 ${thoughtSeconds} 秒` : "思考过程"}
+                  </span>
+                  <ChevronRight
+                    size={13}
+                    className={`yc-codex-chevron${reasoningOpen ? " is-open" : ""}`}
+                  />
+                </button>
+                {reasoningOpen && (
+                  <div className="yc-codex-thought-body">{message.reasoning}</div>
+                )}
+              </>
+            ) : (
+              <div className="yc-codex-thought-done-label">
+                已思考 {thoughtSeconds} 秒
+              </div>
+            )}
           </div>
         )}
 
@@ -163,7 +232,7 @@ export function MessageItem({
         )}
 
         {message.content ? (
-          <div className="yc-markdown">
+          <div className={`yc-markdown${message.isStreaming ? " is-streaming" : ""}`}>
             <ReactMarkdown
               remarkPlugins={[remarkGfm]}
               components={{
@@ -206,11 +275,7 @@ export function MessageItem({
             >
               {message.content}
             </ReactMarkdown>
-          </div>
-        ) : message.isStreaming && !message.reasoning ? (
-          <div className="yc-thinking-line">
-            <Sparkles size={14} className="yc-pulse" />
-            <span>{message.kind === "image" ? "正在创作图片，请稍候…" : "正在生成回答…"}</span>
+            {message.isStreaming && <span className="yc-stream-dot" aria-hidden />}
           </div>
         ) : null}
 

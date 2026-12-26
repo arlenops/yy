@@ -408,9 +408,9 @@ pub fn parse_sse_data(data: &str) -> (Option<String>, Option<String>, bool) {
                 if let Some(r) = delta
                     .get("reasoning_content")
                     .or_else(|| delta.get("reasoning"))
-                    .and_then(|v| v.as_str())
+                    .or_else(|| delta.get("thinking"))
                 {
-                    reasoning.push_str(r);
+                    extract_content_text(r, &mut reasoning);
                 }
                 if let Some(c) = delta.get("content") {
                     extract_content_text(c, &mut text);
@@ -419,9 +419,9 @@ pub fn parse_sse_data(data: &str) -> (Option<String>, Option<String>, bool) {
                 if let Some(r) = msg
                     .get("reasoning_content")
                     .or_else(|| msg.get("reasoning"))
-                    .and_then(|v| v.as_str())
+                    .or_else(|| msg.get("thinking"))
                 {
-                    reasoning.push_str(r);
+                    extract_content_text(r, &mut reasoning);
                 }
                 if let Some(c) = msg.get("content") {
                     extract_content_text(c, &mut text);
@@ -439,6 +439,123 @@ pub fn parse_sse_data(data: &str) -> (Option<String>, Option<String>, bool) {
         },
         false,
     )
+}
+
+fn longest_tag_prefix_len(s: &str, tag: &str) -> usize {
+    let max_len = s.len().min(tag.len().saturating_sub(1));
+    for len in (1..=max_len).rev() {
+        let start = s.len() - len;
+        if s.is_char_boundary(start) && &s[start..] == &tag[..len] {
+            return len;
+        }
+    }
+    0
+}
+
+#[derive(Default)]
+struct ThinkTagSplitter {
+    in_think: bool,
+    pending: String,
+}
+
+impl ThinkTagSplitter {
+    fn push(&mut self, input: &str) -> (Option<String>, Option<String>) {
+        self.pending.push_str(input);
+        let mut content = String::new();
+        let mut reasoning = String::new();
+
+        loop {
+            if !self.in_think {
+                if let Some(idx) = self.pending.find("<think>") {
+                    content.push_str(&self.pending[..idx]);
+                    self.pending.drain(..idx + "<think>".len());
+                    self.in_think = true;
+                } else {
+                    let keep = longest_tag_prefix_len(&self.pending, "<think>");
+                    let emit_end = self.pending.len() - keep;
+                    if emit_end > 0 {
+                        content.push_str(&self.pending[..emit_end]);
+                        self.pending.drain(..emit_end);
+                    }
+                    break;
+                }
+            } else if let Some(idx) = self.pending.find("</think>") {
+                reasoning.push_str(&self.pending[..idx]);
+                self.pending.drain(..idx + "</think>".len());
+                self.in_think = false;
+            } else {
+                let keep = longest_tag_prefix_len(&self.pending, "</think>");
+                let emit_end = self.pending.len() - keep;
+                if emit_end > 0 {
+                    reasoning.push_str(&self.pending[..emit_end]);
+                    self.pending.drain(..emit_end);
+                }
+                break;
+            }
+        }
+
+        (
+            if content.is_empty() { None } else { Some(content) },
+            if reasoning.is_empty() { None } else { Some(reasoning) },
+        )
+    }
+
+    fn flush(&mut self) -> (Option<String>, Option<String>) {
+        if self.pending.is_empty() {
+            return (None, None);
+        }
+        let rest = std::mem::take(&mut self.pending);
+        if self.in_think {
+            (None, Some(rest))
+        } else {
+            (Some(rest), None)
+        }
+    }
+}
+
+fn emit_stream_chunk(
+    app: &AppHandle,
+    request_id: &str,
+    splitter: &mut ThinkTagSplitter,
+    text: Option<String>,
+    reasoning: Option<String>,
+) {
+    if let Some(r) = reasoning {
+        let _ = app.emit(
+            "yycode-stream",
+            StreamEvent {
+                request_id: request_id.to_string(),
+                kind: "reasoning".to_string(),
+                text: Some(r),
+                error: None,
+            },
+        );
+    }
+    if let Some(t) = text {
+        let (clean_text, inline_reasoning) = splitter.push(&t);
+        if let Some(r) = inline_reasoning {
+            let _ = app.emit(
+                "yycode-stream",
+                StreamEvent {
+                    request_id: request_id.to_string(),
+                    kind: "reasoning".to_string(),
+                    text: Some(r),
+                    error: None,
+                },
+            );
+        }
+        if let Some(c) = clean_text {
+            let _ = app.emit(
+                "yycode-stream",
+                StreamEvent {
+                    request_id: request_id.to_string(),
+                    kind: "delta".to_string(),
+                    text: Some(c),
+                    error: None,
+                },
+            );
+        }
+    }
 }
 
 fn extract_content_text(val: &Value, out: &mut String) {
@@ -782,6 +899,9 @@ async fn run_chat_stream(
             .post(url)
             .header("Authorization", format!("Bearer {token}"))
             .header("X-Device-Id", &device_id)
+            .header("Accept", "text/event-stream")
+            .header("Accept-Encoding", "identity")
+            .header("Cache-Control", "no-cache")
             .json(&body)
             .send()
             .await
@@ -811,10 +931,13 @@ async fn run_chat_stream(
             .unwrap_or("")
             .to_lowercase();
 
+        let mut splitter = ThinkTagSplitter::default();
         if content_type.contains("application/json") {
             let raw = resp.text().await.unwrap_or_default();
             let (text, reasoning, _) = parse_sse_data(&raw);
-            if let Some(r) = reasoning {
+            emit_stream_chunk(app, request_id, &mut splitter, text, reasoning);
+            let (rem_t, rem_r) = splitter.flush();
+            if let Some(r) = rem_r {
                 let _ = app.emit(
                     "yycode-stream",
                     StreamEvent {
@@ -825,7 +948,7 @@ async fn run_chat_stream(
                     },
                 );
             }
-            if let Some(t) = text {
+            if let Some(t) = rem_t {
                 let _ = app.emit(
                     "yycode-stream",
                     StreamEvent {
@@ -857,28 +980,7 @@ async fn run_chat_stream(
                 }
                 let data = trimmed.trim_start_matches("data:").trim();
                 let (text, reasoning, is_done) = parse_sse_data(data);
-                if let Some(r) = reasoning {
-                    let _ = app.emit(
-                        "yycode-stream",
-                        StreamEvent {
-                            request_id: request_id.to_string(),
-                            kind: "reasoning".to_string(),
-                            text: Some(r),
-                            error: None,
-                        },
-                    );
-                }
-                if let Some(t) = text {
-                    let _ = app.emit(
-                        "yycode-stream",
-                        StreamEvent {
-                            request_id: request_id.to_string(),
-                            kind: "delta".to_string(),
-                            text: Some(t),
-                            error: None,
-                        },
-                    );
-                }
+                emit_stream_chunk(app, request_id, &mut splitter, text, reasoning);
                 if is_done {
                     saw_done = true;
                     break;
@@ -893,28 +995,30 @@ async fn run_chat_stream(
         if !saw_done && tail.starts_with("data:") {
             let data = tail.trim_start_matches("data:").trim();
             let (text, reasoning, _) = parse_sse_data(data);
-            if let Some(r) = reasoning {
-                let _ = app.emit(
-                    "yycode-stream",
-                    StreamEvent {
-                        request_id: request_id.to_string(),
-                        kind: "reasoning".to_string(),
-                        text: Some(r),
-                        error: None,
-                    },
-                );
-            }
-            if let Some(t) = text {
-                let _ = app.emit(
-                    "yycode-stream",
-                    StreamEvent {
-                        request_id: request_id.to_string(),
-                        kind: "delta".to_string(),
-                        text: Some(t),
-                        error: None,
-                    },
-                );
-            }
+            emit_stream_chunk(app, request_id, &mut splitter, text, reasoning);
+        }
+        let (rem_t, rem_r) = splitter.flush();
+        if let Some(r) = rem_r {
+            let _ = app.emit(
+                "yycode-stream",
+                StreamEvent {
+                    request_id: request_id.to_string(),
+                    kind: "reasoning".to_string(),
+                    text: Some(r),
+                    error: None,
+                },
+            );
+        }
+        if let Some(t) = rem_t {
+            let _ = app.emit(
+                "yycode-stream",
+                StreamEvent {
+                    request_id: request_id.to_string(),
+                    kind: "delta".to_string(),
+                    text: Some(t),
+                    error: None,
+                },
+            );
         }
         return Ok(());
     }
@@ -1250,6 +1354,33 @@ mod tests {
         assert!(t2.is_none());
         assert!(r2.is_none());
         assert!(done2);
+
+        let (t3, r3, done3) = parse_sse_data(
+            r#"{"choices":[{"delta":{"thinking":"claude思考","content":"正文"}}]}"#,
+        );
+        assert_eq!(r3.as_deref(), Some("claude思考"));
+        assert_eq!(t3.as_deref(), Some("正文"));
+        assert!(!done3);
+    }
+
+    #[test]
+    fn think_tag_splitter_handles_split_chunks_and_utf8() {
+        let mut s = ThinkTagSplitter::default();
+        let (c1, r1) = s.push("前缀<thi");
+        assert_eq!(c1.as_deref(), Some("前缀"));
+        assert!(r1.is_none());
+
+        let (c2, r2) = s.push("nk>思考内容</thi");
+        assert!(c2.is_none());
+        assert_eq!(r2.as_deref(), Some("思考内容"));
+
+        let (c3, r3) = s.push("nk>正式回答");
+        assert_eq!(c3.as_deref(), Some("正式回答"));
+        assert!(r3.is_none());
+
+        let (cf, rf) = s.flush();
+        assert!(cf.is_none());
+        assert!(rf.is_none());
     }
 
     #[test]
