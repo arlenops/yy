@@ -3,6 +3,7 @@ import { describe, it } from 'node:test'
 import { verifyCallbackState } from '../plugin-auth/src/index.ts'
 import { detectImageMime, isDedicatedImagesApiModel, mimeToExt } from '../plugin-image/src/index.ts'
 import { extractApiErrorMessage, groupToProvider, isAuxiliaryPrompt, parseSseData, sanitizeSystemPrompt, ThinkTagSplitter, YycodeLlmAdapter } from '../plugin-llm/src/index.ts'
+import { createUpdaterStore, INITIAL_STATUS } from '../plugin-updater/src/client/updateStore.ts'
 import { compareSemver, isAllowedDownloadUrl, sanitizeInstallerFilename } from '../plugin-updater/src/index.ts'
 
 describe('yycode plugin helpers', () => {
@@ -194,5 +195,51 @@ describe('yycode plugin helpers', () => {
     assert.equal(sanitizeInstallerFilename('https://yycode.dkai.top/downloads/../../evil.exe', 'win32'), null)
     assert.equal(sanitizeInstallerFilename('https://yycode.dkai.top/downloads/bad.bat', 'win32'), null)
     assert.equal(sanitizeInstallerFilename('https://yycode.dkai.top/downloads/YYcode.exe', 'darwin'), null)
+  })
+
+  it('emits fresh snapshot references when updater modal opens, closes, or updates status', () => {
+    const store = createUpdaterStore()
+    let notifications = 0
+    const unsubscribe = store.subscribe(() => {
+      notifications += 1
+    })
+    try {
+      const s0 = store.getSnapshot()
+      assert.equal(s0.manualModalOpen, false)
+      assert.equal(Object.is(s0, store.getInitialSnapshot()), true)
+
+      const s1 = store.openManualModal()
+      assert.equal(s1.manualModalOpen, true)
+      assert.equal(Object.is(s0, s1), false)
+      assert.equal(Object.is(store.getSnapshot(), s1), true)
+      assert.equal(notifications, 1)
+
+      // Idempotent open does not notify again
+      const s1Again = store.openManualModal()
+      assert.equal(Object.is(s1, s1Again), true)
+      assert.equal(notifications, 1)
+
+      // setStatus without explicit flag preserves manualModalOpen
+      const s2 = store.setStatus({ ...INITIAL_STATUS, hasUpdate: true, latestVersion: '1.2.0' })
+      assert.equal(s2.manualModalOpen, true)
+      assert.equal(s2.status.latestVersion, '1.2.0')
+      assert.equal(Object.is(s1, s2), false)
+      assert.equal(notifications, 2)
+
+      // closeManualModal returns a strictly new snapshot reference
+      const s3 = store.closeManualModal()
+      assert.equal(s3.manualModalOpen, false)
+      assert.equal(Object.is(s2, s3), false)
+      assert.equal(Object.is(store.getSnapshot(), s3), true)
+      assert.equal(notifications, 3)
+
+      // setStatus with explicit false closes modal
+      store.openManualModal()
+      const s4 = store.setStatus({ ...INITIAL_STATUS, dismissed: true }, false)
+      assert.equal(s4.manualModalOpen, false)
+      assert.equal(s4.status.dismissed, true)
+    } finally {
+      unsubscribe()
+    }
   })
 })

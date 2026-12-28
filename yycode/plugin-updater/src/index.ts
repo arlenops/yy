@@ -8,7 +8,7 @@ import type { ServerResponse } from 'node:http'
 import { basename, join } from 'node:path'
 
 const DEFAULT_API_BASE_URL = 'https://yycode.dkai.top'
-const FALLBACK_APP_VERSION = '1.1.0'
+const FALLBACK_APP_VERSION = '1.1.1'
 const INITIAL_CHECK_DELAY_MS = 8_000
 const PERIODIC_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000
 

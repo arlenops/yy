@@ -1,72 +1,17 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import css from './Updater.module.css'
+import { type ClientUpdateStatus, updaterStore } from './updateStore.ts'
 
-export type UpdatePhase =
-  | 'idle'
-  | 'checking'
-  | 'available'
-  | 'downloading'
-  | 'verifying'
-  | 'ready'
-  | 'installing'
-  | 'error'
+export type { ClientUpdateStatus, UpdatePhase } from './updateStore.ts'
 
-export interface ClientUpdateStatus {
-  currentVersion: string
-  latestVersion: string
-  minVersion: string
-  hasUpdate: boolean
-  force: boolean
-  releaseNotes: string
-  downloadUrl: string
-  sha256: string
-  totalBytes: number
-  downloadedBytes: number
-  percent: number
-  phase: UpdatePhase
-  dismissed: boolean
-  downloadedPath: string | null
-  error: string | null
-  checkedAt: number | null
-  platform: string
-  arch: string
-  actionHint: string | null
-}
-
-const INITIAL_STATUS: ClientUpdateStatus = {
-  currentVersion: '1.1.0',
-  latestVersion: '1.1.0',
-  minVersion: '1.0.0',
-  hasUpdate: false,
-  force: false,
-  releaseNotes: '',
-  downloadUrl: '',
-  sha256: '',
-  totalBytes: 0,
-  downloadedBytes: 0,
-  percent: 0,
-  phase: 'idle',
-  dismissed: false,
-  downloadedPath: null,
-  error: null,
-  checkedAt: null,
-  platform: '',
-  arch: '',
-  actionHint: null,
-}
-
-let currentStatus: ClientUpdateStatus = INITIAL_STATUS
-let manualModalOpen = false
 let sourceStarted = false
 let pollTimer: number | null = null
-const listeners = new Set<() => void>()
 
-function emit(): void {
+function emitStatusEvent(status: ClientUpdateStatus): void {
   if (typeof window !== 'undefined') {
-    ;(window as unknown as { __yycodeUpdateStatus?: ClientUpdateStatus }).__yycodeUpdateStatus = currentStatus
-    window.dispatchEvent(new CustomEvent('yycode:update-status', { detail: currentStatus }))
+    ;(window as unknown as { __yycodeUpdateStatus?: ClientUpdateStatus }).__yycodeUpdateStatus = status
+    window.dispatchEvent(new CustomEvent('yycode:update-status', { detail: status }))
   }
-  for (const fn of listeners) fn()
 }
 
 function syncPolling(): void {
@@ -74,11 +19,12 @@ function syncPolling(): void {
     window.clearInterval(pollTimer)
     pollTimer = null
   }
+  const phase = updaterStore.getSnapshot().status.phase
   const fast =
-    currentStatus.phase === 'checking' ||
-    currentStatus.phase === 'downloading' ||
-    currentStatus.phase === 'verifying' ||
-    currentStatus.phase === 'installing'
+    phase === 'checking' ||
+    phase === 'downloading' ||
+    phase === 'verifying' ||
+    phase === 'installing'
   const intervalMs = fast ? 500 : 120_000
   pollTimer = window.setInterval(() => {
     if (fast || document.visibilityState === 'visible') {
@@ -87,10 +33,10 @@ function syncPolling(): void {
   }, intervalMs)
 }
 
-function applyStatus(next: ClientUpdateStatus): void {
-  currentStatus = next
+function applyStatus(next: ClientUpdateStatus, manualModalOpen?: boolean): void {
+  const snap = updaterStore.setStatus(next, manualModalOpen)
   syncPolling()
-  emit()
+  emitStatusEvent(snap.status)
 }
 
 async function fetchStatus(): Promise<void> {
@@ -108,21 +54,43 @@ async function fetchStatus(): Promise<void> {
 }
 
 async function triggerCheck(openDialog: boolean): Promise<void> {
+  const prev = updaterStore.getSnapshot().status
+  const busyPhase =
+    prev.phase === 'downloading' || prev.phase === 'verifying' || prev.phase === 'installing'
+  if (busyPhase) {
+    if (openDialog) {
+      updaterStore.openManualModal()
+    }
+    void fetchStatus()
+    return
+  }
   if (openDialog) {
-    manualModalOpen = true
-    applyStatus({ ...currentStatus, phase: currentStatus.phase === 'downloading' ? 'downloading' : 'checking', error: null })
+    applyStatus({ ...prev, phase: 'checking', error: null }, true)
   }
   try {
     const resp = await fetch('/api/yycode/update/check', {
       method: 'POST',
       credentials: 'same-origin',
     })
-    if (!resp.ok) return
+    if (!resp.ok) {
+      if (openDialog) {
+        applyStatus({
+          ...updaterStore.getSnapshot().status,
+          phase: 'error',
+          error: `检查更新失败（HTTP ${resp.status}）`,
+        })
+      }
+      return
+    }
     const data = (await resp.json()) as ClientUpdateStatus
     applyStatus(data)
   } catch {
     if (openDialog) {
-      applyStatus({ ...currentStatus, phase: 'error', error: '检查更新失败，请检查网络连接' })
+      applyStatus({
+        ...updaterStore.getSnapshot().status,
+        phase: 'error',
+        error: '检查更新失败，请检查网络连接',
+      })
     }
   }
 }
@@ -150,14 +118,13 @@ export function YycodeUpdateOverlay() {
     ensureStarted()
   }, [])
 
-  const snapshot = useSyncExternalStore(
-    (cb) => {
-      listeners.add(cb)
-      return () => { listeners.delete(cb) }
-    },
-    () => currentStatus,
-    () => INITIAL_STATUS,
+  const storeSnapshot = useSyncExternalStore(
+    updaterStore.subscribe,
+    updaterStore.getSnapshot,
+    updaterStore.getInitialSnapshot,
   )
+  const snapshot = storeSnapshot.status
+  const manualModalOpen = storeSnapshot.manualModalOpen
 
   const [busy, setBusy] = useState(false)
   const [hint, setHint] = useState<string | null>(null)
@@ -166,12 +133,25 @@ export function YycodeUpdateOverlay() {
   const showToastCard = !manualModalOpen && snapshot.hasUpdate && !snapshot.dismissed && !isForce
   const showModal = manualModalOpen || isForce
 
+  useEffect(() => {
+    if (!showModal || isForce) return
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setHint(null)
+        updaterStore.closeManualModal()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [showModal, isForce])
+
   if (!showModal && !showToastCard) return null
 
   const closeManual = () => {
-    manualModalOpen = false
     setHint(null)
-    emit()
+    updaterStore.closeManualModal()
   }
 
   const handleDownload = async () => {
@@ -182,7 +162,21 @@ export function YycodeUpdateOverlay() {
         method: 'POST',
         credentials: 'same-origin',
       })
-      if (resp.ok) applyStatus((await resp.json()) as ClientUpdateStatus)
+      if (!resp.ok) {
+        applyStatus({
+          ...updaterStore.getSnapshot().status,
+          phase: 'error',
+          error: `启动下载失败（HTTP ${resp.status}），请重试或使用浏览器手动下载`,
+        })
+        return
+      }
+      applyStatus((await resp.json()) as ClientUpdateStatus)
+    } catch {
+      applyStatus({
+        ...updaterStore.getSnapshot().status,
+        phase: 'error',
+        error: '启动下载失败，请检查网络连接后重试',
+      })
     } finally {
       setBusy(false)
     }
@@ -198,7 +192,7 @@ export function YycodeUpdateOverlay() {
       })
       const out = (await resp.json().catch(() => ({}))) as { ok?: boolean; action?: string; error?: string }
       if (!resp.ok || !out.ok) {
-        applyStatus({ ...currentStatus, phase: 'error', error: out.error || '启动安装失败，请手动下载更新' })
+        applyStatus({ ...updaterStore.getSnapshot().status, phase: 'error', error: out.error || '启动安装失败，请手动下载更新' })
         return
       }
       if (out.action === 'restarting') {
@@ -215,26 +209,23 @@ export function YycodeUpdateOverlay() {
   }
 
   const handleDismiss = async () => {
-    manualModalOpen = false
     setHint(null)
+    applyStatus({ ...updaterStore.getSnapshot().status, dismissed: true }, false)
     try {
       const resp = await fetch('/api/yycode/update/dismiss', {
         method: 'POST',
         credentials: 'same-origin',
       })
       if (resp.ok) {
-        applyStatus((await resp.json()) as ClientUpdateStatus)
-        return
+        applyStatus((await resp.json()) as ClientUpdateStatus, false)
       }
     } catch {
-      // ignore
+      // ignore network error; local optimistic dismiss already applied
     }
-    applyStatus({ ...currentStatus, dismissed: true })
   }
 
   const handleOpenUpdateDialog = () => {
-    manualModalOpen = true
-    emit()
+    updaterStore.openManualModal()
   }
 
   if (showToastCard) {
@@ -271,7 +262,15 @@ export function YycodeUpdateOverlay() {
   const installLabel = snapshot.platform === 'darwin' ? '打开安装镜像' : '重启并安装'
 
   return (
-    <div className={css.backdrop} role="dialog" aria-modal="true" aria-label="YYcode 在线更新">
+    <div
+      className={css.backdrop}
+      role="dialog"
+      aria-modal="true"
+      aria-label="YYcode 在线更新"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !isForce) closeManual()
+      }}
+    >
       <div className={css.modal}>
         <div className={css.header}>
           <div className={css.titleRow}>
