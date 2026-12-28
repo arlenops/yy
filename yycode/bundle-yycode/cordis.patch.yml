@@ -221,3 +221,5 @@
       name: '@yycode/plugin-image'
     - id: yycode-llm
       name: '@yycode/plugin-llm'
+    - id: yycode-updater
+      name: '@yycode/plugin-updater'

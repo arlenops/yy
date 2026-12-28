@@ -1,7 +1,7 @@
 {
   "name": "@yycode/bundle-yycode",
   "description": "YYcode top-level product overlay bundle: removes upstream branding/telemetry/clutter and mounts YYcode plugins",
-  "version": "0.1.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "exports": {
@@ -20,7 +20,8 @@
     "@yycode/plugin-brand": "workspace:*",
     "@yycode/plugin-auth": "workspace:*",
     "@yycode/plugin-image": "workspace:*",
-    "@yycode/plugin-llm": "workspace:*"
+    "@yycode/plugin-llm": "workspace:*",
+    "@yycode/plugin-updater": "workspace:*"
   },
   "license": "MIT"
 }

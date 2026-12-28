@@ -539,10 +539,10 @@ export async function packageTarget(
       '--pack-destination',
       buildPaths.packedDsh,
     ], buildEnv, REPOSITORY_ROOT)
-    for (const dir of ['yycode/plugin-brand', 'yycode/plugin-auth', 'yycode/plugin-image', 'yycode/plugin-llm']) {
+    for (const dir of ['yycode/plugin-brand', 'yycode/plugin-auth', 'yycode/plugin-image', 'yycode/plugin-llm', 'yycode/plugin-updater']) {
       await executePreparation(['--dir', dir, 'run', 'bundle'], buildEnv, REPOSITORY_ROOT)
     }
-    for (const dir of ['yycode/plugin-brand', 'yycode/plugin-auth', 'yycode/plugin-image', 'yycode/plugin-llm', 'yycode/bundle-yycode']) {
+    for (const dir of ['yycode/plugin-brand', 'yycode/plugin-auth', 'yycode/plugin-image', 'yycode/plugin-llm', 'yycode/plugin-updater', 'yycode/bundle-yycode']) {
       await executePreparation(['--dir', dir, 'pack', '--pack-destination', buildPaths.packedDsh], buildEnv, REPOSITORY_ROOT)
     }
     await executePreparation(['run', 'release:pack', '--family', 'vendor', '--out', buildPaths.packedVendor, ...packArguments], buildEnv, REPOSITORY_ROOT)

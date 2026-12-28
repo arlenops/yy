@@ -217,7 +217,7 @@
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 5px;
   padding: 6px 4px 2px;
   border-top: 0.5px solid var(--dsw-alias-border-l2, rgba(15, 23, 42, 0.08));
   box-sizing: border-box;
@@ -323,7 +323,7 @@
 
 .rechargeBtn {
   height: 24px;
-  padding: 0 8px;
+  padding: 0 7px;
   border-radius: 6px;
   border: 0.5px solid rgba(16, 185, 129, 0.28);
   background: rgba(16, 185, 129, 0.12);
@@ -368,11 +368,12 @@
 }
 
 .toolIconBtn {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: 0;
   border-radius: 7px;
@@ -383,13 +384,32 @@
   transition: background-color 0.15s ease, color 0.15s ease;
 }
 
+.updateDot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #10b981;
+  box-shadow: 0 0 0 1.5px var(--dsw-alias-bg-layer-1, #ffffff);
+}
+
+.plainFooterRow {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .toolIconBtn:hover {
   background: var(--dsw-alias-interactive-bg-hover, rgba(15, 23, 42, 0.06));
   color: var(--dsw-alias-label-primary, currentColor);
 }
 
 .plainSettingsRow {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   height: 36px;
   display: flex;
   align-items: center;

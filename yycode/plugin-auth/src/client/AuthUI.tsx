@@ -335,6 +335,49 @@ function SettingsIcon() {
   )
 }
 
+function UpdateIcon() {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M12 3v12" />
+      <path d="m7 10 5 5 5-5" />
+      <path d="M5 20h14" />
+    </svg>
+  )
+}
+
+function useUpdateBadge(): { hasUpdate: boolean; latestVersion: string } {
+  const [badge, setBadge] = useState<{ hasUpdate: boolean; latestVersion: string }>(() => {
+    if (typeof window === 'undefined') return { hasUpdate: false, latestVersion: '' }
+    const s = (window as unknown as { __yycodeUpdateStatus?: { hasUpdate?: boolean; latestVersion?: string } }).__yycodeUpdateStatus
+    return {
+      hasUpdate: Boolean(s?.hasUpdate),
+      latestVersion: typeof s?.latestVersion === 'string' ? s.latestVersion : '',
+    }
+  })
+  useEffect(() => {
+    const onStatus = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ hasUpdate?: boolean; latestVersion?: string }>).detail
+      setBadge({
+        hasUpdate: Boolean(detail?.hasUpdate),
+        latestVersion: typeof detail?.latestVersion === 'string' ? detail.latestVersion : '',
+      })
+    }
+    window.addEventListener('yycode:update-status', onStatus)
+    return () => { window.removeEventListener('yycode:update-status', onStatus) }
+  }, [])
+  return badge
+}
+
 export interface YycodeAccountFooterProps {
   wide: boolean
   openSettings?: (sectionId?: string) => void
@@ -342,7 +385,16 @@ export interface YycodeAccountFooterProps {
 
 export function YycodeAccountFooter({ wide, openSettings }: YycodeAccountFooterProps) {
   const { status } = useYycodeAuth()
+  const updateBadge = useUpdateBadge()
   const [refreshing, setRefreshing] = useState(false)
+
+  const updateTitle = updateBadge.hasUpdate
+    ? `发现新版本 v${updateBadge.latestVersion}（点击更新）`
+    : '检查更新'
+
+  const triggerCheckUpdate = () => {
+    window.dispatchEvent(new CustomEvent('yycode:check-update'))
+  }
 
   if (!status.authenticated) {
     if (!wide) {
@@ -359,14 +411,26 @@ export function YycodeAccountFooter({ wide, openSettings }: YycodeAccountFooterP
       )
     }
     return (
-      <button
-        type="button"
-        className={css.plainSettingsRow}
-        onClick={() => openSettings?.()}
-      >
-        <SettingsIcon />
-        <span>设置</span>
-      </button>
+      <div className={css.plainFooterRow}>
+        <button
+          type="button"
+          className={css.plainSettingsRow}
+          onClick={() => openSettings?.()}
+        >
+          <SettingsIcon />
+          <span>设置</span>
+        </button>
+        <button
+          type="button"
+          className={css.toolIconBtn}
+          title={updateTitle}
+          aria-label={updateTitle}
+          onClick={triggerCheckUpdate}
+        >
+          <UpdateIcon />
+          {updateBadge.hasUpdate && <span className={css.updateDot} aria-hidden="true" />}
+        </button>
+      </div>
     )
   }
 
@@ -434,6 +498,16 @@ export function YycodeAccountFooter({ wide, openSettings }: YycodeAccountFooterP
           onClick={() => window.open(status.rechargeUrl, '_blank', 'noopener,noreferrer')}
         >
           充值
+        </button>
+        <button
+          type="button"
+          className={css.toolIconBtn}
+          title={updateTitle}
+          aria-label={updateTitle}
+          onClick={triggerCheckUpdate}
+        >
+          <UpdateIcon />
+          {updateBadge.hasUpdate && <span className={css.updateDot} aria-hidden="true" />}
         </button>
         <button
           type="button"

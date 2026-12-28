@@ -3,6 +3,7 @@ import { describe, it } from 'node:test'
 import { verifyCallbackState } from '../plugin-auth/src/index.ts'
 import { detectImageMime, isDedicatedImagesApiModel, mimeToExt } from '../plugin-image/src/index.ts'
 import { extractApiErrorMessage, groupToProvider, isAuxiliaryPrompt, parseSseData, sanitizeSystemPrompt, ThinkTagSplitter, YycodeLlmAdapter } from '../plugin-llm/src/index.ts'
+import { compareSemver, isAllowedDownloadUrl, sanitizeInstallerFilename } from '../plugin-updater/src/index.ts'
 
 describe('yycode plugin helpers', () => {
   it('verifies browser login callback state strictly in constant time', () => {
@@ -168,5 +169,30 @@ describe('yycode plugin helpers', () => {
     assert.equal(isAuxiliaryPrompt('Summarize the preceding conversation for compaction.'), true)
     assert.equal(isAuxiliaryPrompt('你是 YYcode 编程与工作助手，请用简体中文交流。'), false)
     assert.equal(isAuxiliaryPrompt(undefined), false)
+  })
+
+  it('compares semver labels and validates updater download urls and filenames safely', () => {
+    assert.equal(compareSemver('1.1.0', '1.0.0'), 1)
+    assert.equal(compareSemver('v1.2.0', '1.1.9'), 1)
+    assert.equal(compareSemver('1.1.0', '1.1.0-rc.1'), 1)
+    assert.equal(compareSemver('1.0.10', '1.0.2'), 1)
+    assert.equal(compareSemver('1.1.0', 'v1.1.0'), 0)
+
+    assert.equal(isAllowedDownloadUrl('https://yycode.dkai.top/downloads/YYcode-1.1.0-win-x64-setup.exe'), true)
+    assert.equal(isAllowedDownloadUrl('http://evil.example.com/setup.exe', 'https://yycode.dkai.top'), false)
+    assert.equal(isAllowedDownloadUrl('http://127.0.0.1:13100/downloads/a.exe', 'http://127.0.0.1:13100'), true)
+    assert.equal(isAllowedDownloadUrl('file:///tmp/setup.exe'), false)
+
+    assert.equal(
+      sanitizeInstallerFilename('https://yycode.dkai.top/downloads/YYcode-1.1.0-win-x64-setup.exe', 'win32'),
+      'YYcode-1.1.0-win-x64-setup.exe',
+    )
+    assert.equal(
+      sanitizeInstallerFilename('https://yycode.dkai.top/downloads/YYcode-1.1.0-mac-arm64.dmg', 'darwin'),
+      'YYcode-1.1.0-mac-arm64.dmg',
+    )
+    assert.equal(sanitizeInstallerFilename('https://yycode.dkai.top/downloads/../../evil.exe', 'win32'), null)
+    assert.equal(sanitizeInstallerFilename('https://yycode.dkai.top/downloads/bad.bat', 'win32'), null)
+    assert.equal(sanitizeInstallerFilename('https://yycode.dkai.top/downloads/YYcode.exe', 'darwin'), null)
   })
 })
