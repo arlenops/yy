@@ -1,0 +1,26 @@
+{
+  "name": "@yycode/bundle-yycode",
+  "description": "YYcode top-level product overlay bundle: removes upstream branding/telemetry/clutter and mounts YYcode plugins",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "cordis.patch.yml"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dependencies": {
+    "@yycode/plugin-brand": "workspace:*",
+    "@yycode/plugin-auth": "workspace:*",
+    "@yycode/plugin-image": "workspace:*",
+    "@yycode/plugin-llm": "workspace:*"
+  },
+  "license": "MIT"
+}

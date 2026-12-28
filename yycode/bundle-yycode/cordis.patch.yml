@@ -1,0 +1,223 @@
+# YYcode top-level overlay patch.
+# Applied after dsh-base, dsh-web-app, and dsh-desktop-host so packages/ stays 100% untouched.
+
+# ── 1. Disable upstream telemetry and remote config ──────────────────────────
+- id: session-telemetry-otel
+  disabled: true
+- id: desktop-product-telemetry
+  disabled: true
+- id: product-analytics
+  disabled: true
+- id: remote-config
+  disabled: true
+
+# ── 2. Disable DeepSeek official account, models, search, and chat import ────
+- id: deepseek-account
+  disabled: true
+- id: deepseek-auth
+  disabled: true
+- id: llm-deepseek
+  disabled: true
+- id: llm-deepseek-account
+  disabled: true
+- id: ui-settings-account
+  disabled: true
+- id: ui-account-notifications
+  disabled: true
+- id: deepseek-chat-import
+  disabled: true
+- id: plugin-package-inventory-deepseek
+  disabled: true
+- id: deepseek-llm-api-extensions
+  disabled: true
+- id: web-search-deepseek
+  disabled: true
+- id: web-deepseek-api
+  disabled: true
+
+# ── 3. Disable official branding, recommendations, and feedback surfaces ─────
+- id: ui-brand-official
+  disabled: true
+- id: action-cards
+  disabled: true
+- id: client-ui-action-cards
+  disabled: true
+- id: creation-recommendations
+  disabled: true
+- id: client-ui-creation-recommendations
+  disabled: true
+- id: plugin-recommendations
+  disabled: true
+- id: client-ui-plugin-recommendations
+  disabled: true
+- id: ui-message-feedback
+  disabled: true
+- id: message-feedback
+  disabled: true
+
+# ── 4. Simplify UI for non-technical users ───────────────────────────────────
+- id: llm-pi-ai
+  disabled: true
+- id: ui-settings-models
+  disabled: true
+- id: ui-plugin-manager
+  disabled: true
+- id: ui-connector-account
+  disabled: true
+- id: mcp-manager
+  disabled: true
+- id: mcp-account
+  disabled: true
+- id: remote-connection
+  disabled: true
+- id: ui-schedule
+  disabled: true
+- id: schedule
+  disabled: true
+- id: ui-agent-team
+  disabled: true
+- id: ui-settings-web-search
+  disabled: true
+- id: ui-settings-subagent
+  disabled: true
+- id: ui-settings-agent-loop
+  disabled: true
+- id: ui-settings-shell
+  disabled: true
+- id: entry-customization
+  disabled: true
+- id: harness-dev-context
+  disabled: true
+
+# ── 5. Override default model and YYcode personas ────────────────────────────
+- id: agent-default-model
+  config:
+    provider: yycode-gpt
+    model: gpt-6.3-astra
+
+- id: auxiliary-model
+  config:
+    model: automatic
+    candidates:
+      - provider: yycode-gpt
+        model: gpt-6.3-astra
+
+- id: system-prompt
+  config:
+    includeHarnessIdentity: false
+    personaPrefix: 你是 YYcode 智能助手（运行在 YYcode 桌面端环境中），当前由 {{model}} 模型驱动。请默认使用简体中文清晰、直接地回答问题。
+
+- id: preset-chat
+  name: '@deepseek-ai/dsh-agent-preset'
+  config:
+    id: chat
+    order: 2
+    plugins:
+      - id: persona
+        name: '@deepseek-ai/dsh-persona'
+        config:
+          prefix: 你是 YYcode 智能助手（运行在 YYcode 桌面端环境中），请默认使用简体中文友好、清晰地回答问题。需要画图时可调用 generate_image 工具并完整输出返回的 yycode-image 代码块。
+          complete: true
+          includeRuntimeContext: false
+      - id: optional-working-directory-context
+        name: '@deepseek-ai/dsh-working-directory-context'
+        config:
+          required: false
+      - id: latest-reminder
+        name: '@deepseek-ai/dsh-latest-reminder'
+      - id: tool-registry-native
+        name: '@deepseek-ai/dsh-tool-registry-native'
+        config:
+          allow: [generate_image]
+      - id: compaction
+        name: cordis:group
+        group: true
+        isolate:
+          compaction: true
+        config:
+          - id: compaction-basic
+            name: '@deepseek-ai/dsh-compaction-basic'
+          - id: command-compact
+            name: '@deepseek-ai/dsh-command-compact'
+
+- id: preset-standard
+  name: '@deepseek-ai/dsh-agent-preset'
+  config:
+    id: standard
+    order: 1
+    plugins:
+      - id: persona
+        name: '@deepseek-ai/dsh-persona'
+        config:
+          prefix: 你是 YYcode 编程与工作助手（运行在 YYcode 桌面端环境中），当前由 {{model}} 模型驱动。请默认使用简体中文交流，并善于操作本地文件、运行命令、编写代码以及调用 generate_image 生成图片配图。
+      - id: progress-updates
+        name: '@deepseek-ai/dsh-progress-updates'
+      - id: agent-instructions
+        name: '@deepseek-ai/dsh-agent-instructions'
+        config:
+          maxBytes: 65536
+      - id: time-context
+        name: '@deepseek-ai/dsh-time-context'
+      - id: tool-bash
+        name: '@deepseek-ai/dsh-tool-bash'
+        disabled: !!js process.platform === 'win32'
+      - id: tool-pwsh
+        name: '@deepseek-ai/dsh-tool-pwsh'
+        disabled: !!js process.platform !== 'win32'
+      - id: tool-fs
+        name: '@deepseek-ai/dsh-tool-fs'
+      - id: tool-fs-search
+        name: '@deepseek-ai/dsh-tool-fs-search'
+        config:
+          sampleOverCapGlobResults: false
+      - id: tool-jobs
+        name: '@deepseek-ai/dsh-tool-jobs'
+      - id: planning
+        name: cordis:group
+        group: true
+        isolate:
+          planMode: true
+        config:
+          - id: plan-mode
+            name: '@deepseek-ai/dsh-plan-mode'
+            config:
+              section: |
+                你当前处于规划模式。请先只读调研并给出清晰方案，等待用户确认后再执行修改。
+      - id: compaction
+        name: cordis:group
+        group: true
+        isolate:
+          compaction: true
+          toolResultPruner: true
+        config:
+          - id: compaction-basic
+            name: '@deepseek-ai/dsh-compaction-basic'
+          - id: command-compact
+            name: '@deepseek-ai/dsh-command-compact'
+          - id: tool-result-pruner
+            name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+            config:
+              thresholdChars: 8192
+              headChars: 4096
+              tailChars: 1024
+      - id: tool-ask-user
+        name: '@deepseek-ai/dsh-tool-ask-user'
+      - id: tool-todo
+        name: '@deepseek-ai/dsh-tool-todo'
+        config:
+          allowParallelInProgress: true
+      - id: present
+        name: '@deepseek-ai/dsh-tool-present'
+      - id: tool-document
+        name: '@deepseek-ai/dsh-tool-document'
+
+# ── 6. Mount YYcode out-of-tree plugins ──────────────────────────────────────
+- insert:
+    - id: yycode-brand
+      name: '@yycode/plugin-brand'
+    - id: yycode-auth
+      name: '@yycode/plugin-auth'
+    - id: yycode-image
+      name: '@yycode/plugin-image'
+    - id: yycode-llm
+      name: '@yycode/plugin-llm'

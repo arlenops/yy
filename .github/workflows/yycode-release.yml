@@ -1,0 +1,192 @@
+name: YYcode Release
+
+on:
+  push:
+    tags:
+      - "yycode-v*"
+  workflow_dispatch:
+    inputs:
+      build_mac_arm64:
+        description: "Build macOS Apple Silicon installer (.dmg)"
+        required: false
+        default: true
+        type: boolean
+      build_mac_x64:
+        description: "Build macOS Intel installer (.dmg)"
+        required: false
+        default: true
+        type: boolean
+      build_win_x64:
+        description: "Build Windows x64 installer (.exe)"
+        required: false
+        default: true
+        type: boolean
+      release_version:
+        description: "Release version label (used for workflow_dispatch)"
+        required: false
+        default: "1.0.0"
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  DSH_TELEMETRY_DISABLED: "1"
+
+jobs:
+  build_mac_arm64:
+    name: macOS Apple Silicon (arm64)
+    if: github.event_name == 'push' || inputs.build_mac_arm64 == true
+    runs-on: macos-14
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Resolve release version
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            echo "VERSION=${GITHUB_REF_NAME#yycode-v}" >> "$GITHUB_ENV"
+          else
+            echo "VERSION=${{ inputs.release_version || '1.0.0' }}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Package YYcode macOS arm64 DMG
+        run: pnpm run package:desktop:mac:arm64:unsigned
+
+      - name: Stage artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-release
+          dmg=$(ls apps/desktop/.desktop-build/targets/mac-arm64/unsigned-artifacts/YYcode-*-mac-arm64-unsigned.dmg | head -n 1)
+          test -f "$dmg"
+          cp "$dmg" "dist-release/YYcode-${VERSION}-mac-arm64.dmg"
+          ls -lh dist-release/
+
+      - name: Upload macOS arm64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yycode-mac-arm64
+          path: dist-release/YYcode-*-mac-arm64.dmg
+          if-no-files-found: error
+
+  build_mac_x64:
+    name: macOS Intel (x64)
+    if: github.event_name == 'push' || inputs.build_mac_x64 == true
+    runs-on: macos-15-intel
+    continue-on-error: true
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Resolve release version
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            echo "VERSION=${GITHUB_REF_NAME#yycode-v}" >> "$GITHUB_ENV"
+          else
+            echo "VERSION=${{ inputs.release_version || '1.0.0' }}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Package YYcode macOS x64 DMG
+        run: pnpm run package:desktop:mac:x64:unsigned
+
+      - name: Stage artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-release
+          dmg=$(ls apps/desktop/.desktop-build/targets/mac-x64/unsigned-artifacts/YYcode-*-mac-x64-unsigned.dmg | head -n 1)
+          test -f "$dmg"
+          cp "$dmg" "dist-release/YYcode-${VERSION}-mac-x64.dmg"
+          ls -lh dist-release/
+
+      - name: Upload macOS x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yycode-mac-x64
+          path: dist-release/YYcode-*-mac-x64.dmg
+          if-no-files-found: error
+
+  build_win_x64:
+    name: Windows (x64)
+    if: github.event_name == 'push' || inputs.build_win_x64 == true
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Resolve release version
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "push") {
+            $ver = $env:GITHUB_REF_NAME -replace '^yycode-v', ''
+          } else {
+            $ver = if ("${{ inputs.release_version }}") { "${{ inputs.release_version }}" } else { "1.0.0" }
+          }
+          "VERSION=$ver" >> $env:GITHUB_ENV
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Package YYcode Windows x64 Installer
+        run: pnpm run package:desktop:win:x64:unsigned
+
+      - name: Stage artifact
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force dist-release | Out-Null
+          $exe = Get-ChildItem "apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts/YYcode-*-win-x64-unsigned.exe" | Select-Object -First 1
+          if (-not $exe) { throw "Windows installer exe not found" }
+          Copy-Item -LiteralPath $exe.FullName -Destination "dist-release/YYcode-$($env:VERSION)-win-x64-setup.exe"
+          Get-ChildItem dist-release/
+
+      - name: Upload Windows x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yycode-win-x64
+          path: dist-release/YYcode-*-win-x64-setup.exe
+          if-no-files-found: error

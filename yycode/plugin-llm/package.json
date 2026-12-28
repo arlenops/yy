@@ -1,0 +1,32 @@
+{
+  "name": "@yycode/plugin-llm",
+  "description": "YYcode multi-group LLM adapter (GPT/Claude/Gemini streaming chat + tool calls + Draw image generation)",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./src/*": "./src/*",
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "bundle": "tsdown"
+  },
+  "license": "MIT",
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "workspace:~"
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh-llm": "workspace:*",
+    "@yycode/plugin-auth": "workspace:*",
+    "@yycode/plugin-image": "workspace:*"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "workspace:~",
+    "@deepseek-ai/dsh-attachment": "workspace:*"
+  },
+  "files": [
+    "lib/index.js"
+  ]
+}

@@ -1,0 +1,32 @@
+.mark {
+  display: block;
+  border-radius: 7px;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+
+.wordmark {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1;
+  color: var(--dsh-text-primary, currentColor);
+  user-select: none;
+}
+
+.heroLayer {
+  display: contents;
+}
+
+.heroFrame {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse 56% 38% at 50% 24%, rgba(16, 185, 129, 0.08), transparent 72%),
+    radial-gradient(ellipse 42% 30% at 62% 34%, rgba(56, 189, 248, 0.06), transparent 70%);
+}
