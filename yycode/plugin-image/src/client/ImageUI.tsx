@@ -26,14 +26,51 @@ interface ImageFenceMeta {
   images?: GalleryItem[]
 }
 
-const SIZE_OPTIONS = [
-  { value: '1024x1024', short: '1:1', title: '1:1 方图', dim: '1024×1024', rw: 12, rh: 12 },
-  { value: '1536x1024', short: '3:2', title: '3:2 横屏', dim: '1536×1024', rw: 15, rh: 10 },
-  { value: '1024x1536', short: '2:3', title: '2:3 竖屏', dim: '1024×1536', rw: 10, rh: 15 },
-] as const
+const CUSTOM_SIZE_MIN = 256
+const CUSTOM_SIZE_MAX = 4096
+
+interface SizeOptionItem {
+  value: string
+  short: string
+  title: string
+  dim: string
+  rw: number
+  rh: number
+  isAuto?: boolean
+}
+
+const SIZE_OPTIONS: readonly SizeOptionItem[] = [
+  { value: 'auto', short: '自动', title: '自动', dim: '模型自适应', rw: 1, rh: 1, isAuto: true },
+  { value: '1024x1024', short: '1:1', title: '方形', dim: '1024×1024', rw: 1, rh: 1 },
+  { value: '1536x1024', short: '3:2', title: '3:2 横版', dim: '1536×1024', rw: 3, rh: 2 },
+  { value: '1024x1536', short: '2:3', title: '2:3 竖版', dim: '1024×1536', rw: 2, rh: 3 },
+  { value: '1536x1152', short: '4:3', title: '4:3 横版', dim: '1536×1152', rw: 4, rh: 3 },
+  { value: '1152x1536', short: '3:4', title: '3:4 竖版', dim: '1152×1536', rw: 3, rh: 4 },
+  { value: '2048x2048', short: '2K 1:1', title: '方形 2K', dim: '2048×2048', rw: 1, rh: 1 },
+  { value: '2048x1152', short: '2K 横', title: '2K 横版', dim: '2048×1152', rw: 16, rh: 9 },
+  { value: '1152x2048', short: '2K 竖', title: '2K 竖版', dim: '1152×2048', rw: 9, rh: 16 },
+  { value: '2048x1536', short: '2K 4:3', title: '4:3 2K', dim: '2048×1536', rw: 4, rh: 3 },
+  { value: '1536x2048', short: '2K 3:4', title: '3:4 2K', dim: '1536×2048', rw: 3, rh: 4 },
+  { value: '2560x1440', short: '16:9', title: '16:9 高清', dim: '2560×1440', rw: 16, rh: 9 },
+  { value: '1440x2560', short: '9:16', title: '9:16 高清', dim: '1440×2560', rw: 9, rh: 16 },
+  { value: '3840x2160', short: '4K 横', title: '4K 横版', dim: '3840×2160', rw: 16, rh: 9 },
+  { value: '2160x3840', short: '4K 竖', title: '4K 竖版', dim: '2160×3840', rw: 9, rh: 16 },
+]
+
+function parseSizeDims(size?: string): { w: number; h: number } | null {
+  if (!size) return null
+  const m = /^(\d{3,4})\s*[xX×]\s*(\d{3,4})$/.exec(size.trim())
+  if (!m) return null
+  const w = Number(m[1])
+  const h = Number(m[2])
+  if (!Number.isInteger(w) || !Number.isInteger(h) || w <= 0 || h <= 0) return null
+  return { w, h }
+}
 
 function formatDim(size?: string): string {
-  return size ? size.replace(/(\d+)\s*[xX]\s*(\d+)/g, '$1×$2') : ''
+  if (!size) return ''
+  if (size.trim().toLowerCase() === 'auto') return '自动'
+  return size.replace(/(\d+)\s*[xX]\s*(\d+)/g, '$1×$2')
 }
 
 function clampScale(next: number): number {
@@ -487,9 +524,11 @@ export function YycodeImageFence({ code, streaming }: { code: string; streaming?
               type="button"
               className={css.lightboxClose}
               aria-label="关闭预览"
+              title="关闭预览 (Esc)"
               onClick={closePreview}
             >
               <CloseIcon />
+              <span>关闭</span>
             </button>
           </div>
 
@@ -592,6 +631,45 @@ export function YycodeImageFence({ code, streaming }: { code: string; streaming?
   )
 }
 
+function AutoSizeIcon() {
+  return (
+    <svg
+      width="12"
+      height="12"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M8 2.2 9.4 6l3.8 1.4-3.8 1.4L8 12.6 6.6 8.8 2.8 7.4 6.6 6Z" />
+      <path d="M12.6 11.2v2.2M11.5 12.3h2.2" />
+    </svg>
+  )
+}
+
+function CustomSizeIcon() {
+  return (
+    <svg
+      width="12"
+      height="12"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M2.5 5h11M2.5 11h11" />
+      <circle cx="5.5" cy="5" r="1.5" fill="var(--dsw-alias-bg-layer-2, #ffffff)" />
+      <circle cx="10.5" cy="11" r="1.5" fill="var(--dsw-alias-bg-layer-2, #ffffff)" />
+    </svg>
+  )
+}
+
 function RatioGlyph({ w, h }: { w: number; h: number }) {
   const maxDim = Math.max(w, h)
   const sw = Math.max(7, Math.round((w / maxDim) * 12))
@@ -645,6 +723,10 @@ function CheckIcon() {
 export function YycodeImageSizeDock(props: { modelDirectory?: ModelDirectoryStoreLike }) {
   const [size, setSize] = useState<string>('1024x1024')
   const [open, setOpen] = useState(false)
+  const [customOpen, setCustomOpen] = useState(false)
+  const [customW, setCustomW] = useState('1024')
+  const [customH, setCustomH] = useState('1024')
+  const [customErr, setCustomErr] = useState<string | null>(null)
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const modelDir = props.modelDirectory
   const provider = useSyncExternalStore(
@@ -667,9 +749,15 @@ export function YycodeImageSizeDock(props: { modelDirectory?: ModelDirectoryStor
     const onPointerDown = (e: MouseEvent) => {
       if (wrapRef.current?.contains(e.target as Node)) return
       setOpen(false)
+      setCustomOpen(false)
+      setCustomErr(null)
     }
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false)
+      if (e.key === 'Escape') {
+        setOpen(false)
+        setCustomOpen(false)
+        setCustomErr(null)
+      }
     }
     document.addEventListener('pointerdown', onPointerDown)
     document.addEventListener('keydown', onKeyDown)
@@ -681,17 +769,60 @@ export function YycodeImageSizeDock(props: { modelDirectory?: ModelDirectoryStor
 
   if (provider !== 'yycode-draw') return null
 
-  const active = SIZE_OPTIONS.find((o) => o.value === size) ?? SIZE_OPTIONS[0]
+  const preset = SIZE_OPTIONS.find((o) => o.value === size) ?? null
+  const customDims = preset ? null : parseSizeDims(size)
+  const isCustomActive = !preset && Boolean(customDims)
+  const triggerLabel = preset ? preset.short : customDims ? `${String(customDims.w)}×${String(customDims.h)}` : '1:1'
+  const triggerTitle = preset
+    ? `画幅尺寸：${preset.title}（${preset.dim}）`
+    : customDims
+      ? `画幅尺寸：自定义（${String(customDims.w)}×${String(customDims.h)}）`
+      : '画幅尺寸'
 
   const updateSize = (next: string) => {
     setSize(next)
     setOpen(false)
+    setCustomOpen(false)
+    setCustomErr(null)
     void fetch('/api/yycode/images/prefs', {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ size: next }),
     }).catch(() => undefined)
+  }
+
+  const handleToggleCustom = () => {
+    if (!customOpen) {
+      const dims = parseSizeDims(size)
+      setCustomW(String(dims?.w ?? 1024))
+      setCustomH(String(dims?.h ?? 1024))
+      setCustomErr(null)
+    }
+    setCustomOpen((v) => !v)
+  }
+
+  const handleApplyCustom = () => {
+    const wt = customW.trim()
+    const ht = customH.trim()
+    if (!/^\d+$/.test(wt) || !/^\d+$/.test(ht)) {
+      setCustomErr(`请输入 ${String(CUSTOM_SIZE_MIN)}–${String(CUSTOM_SIZE_MAX)} 之间的整数`)
+      return
+    }
+    const w = Number(wt)
+    const h = Number(ht)
+    if (
+      !Number.isInteger(w) ||
+      !Number.isInteger(h) ||
+      w < CUSTOM_SIZE_MIN ||
+      w > CUSTOM_SIZE_MAX ||
+      h < CUSTOM_SIZE_MIN ||
+      h > CUSTOM_SIZE_MAX
+    ) {
+      setCustomErr(`请输入 ${String(CUSTOM_SIZE_MIN)}–${String(CUSTOM_SIZE_MAX)} 之间的整数`)
+      return
+    }
+    updateSize(`${String(w)}x${String(h)}`)
   }
 
   return (
@@ -702,43 +833,137 @@ export function YycodeImageSizeDock(props: { modelDirectory?: ModelDirectoryStor
         data-open={open || undefined}
         aria-haspopup="menu"
         aria-expanded={open}
-        title={`画幅比例：${active.title}（${active.dim}）`}
-        onClick={() => setOpen((v) => !v)}
+        title={triggerTitle}
+        onClick={() => {
+          setOpen((v) => {
+            if (v) {
+              setCustomOpen(false)
+              setCustomErr(null)
+            }
+            return !v
+          })
+        }}
       >
-        <RatioGlyph w={active.rw} h={active.rh} />
-        <span className={css.ratioTriggerLabel}>{active.short}</span>
+        {preset?.isAuto ? (
+          <AutoSizeIcon />
+        ) : customDims ? (
+          <RatioGlyph w={customDims.w} h={customDims.h} />
+        ) : (
+          <RatioGlyph w={preset?.rw ?? 1} h={preset?.rh ?? 1} />
+        )}
+        <span className={css.ratioTriggerLabel}>{triggerLabel}</span>
         <ChevronDownIcon open={open} />
       </button>
 
       {open && (
-        <div className={css.ratioMenu} role="menu" aria-label="画幅比例">
-          <div className={css.ratioMenuHead}>画幅比例</div>
-          {SIZE_OPTIONS.map((opt) => {
-            const isActive = opt.value === active.value
-            return (
-              <button
-                key={opt.value}
-                type="button"
-                role="menuitemradio"
-                aria-checked={isActive}
-                className={`${css.ratioOption}${isActive ? ` ${css.ratioOptionActive}` : ''}`}
-                onClick={() => updateSize(opt.value)}
-              >
-                <span className={css.ratioOptionPreview}>
-                  <RatioGlyph w={opt.rw} h={opt.rh} />
-                </span>
-                <span className={css.ratioOptionText}>
-                  <span className={css.ratioOptionTitle}>{opt.title}</span>
-                  <span className={css.ratioOptionDim}>{opt.dim}</span>
-                </span>
-                {isActive && (
-                  <span className={css.ratioCheck}>
-                    <CheckIcon />
+        <div className={css.ratioMenu} role="menu" aria-label="画幅尺寸">
+          <div className={css.ratioMenuHead}>画幅尺寸</div>
+          <div className={css.ratioList}>
+            {SIZE_OPTIONS.map((opt) => {
+              const isActive = opt.value === preset?.value
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={isActive}
+                  className={`${css.ratioOption}${isActive ? ` ${css.ratioOptionActive}` : ''}`}
+                  onClick={() => updateSize(opt.value)}
+                >
+                  <span className={css.ratioOptionPreview}>
+                    {opt.isAuto ? <AutoSizeIcon /> : <RatioGlyph w={opt.rw} h={opt.rh} />}
                   </span>
-                )}
-              </button>
-            )
-          })}
+                  <span className={css.ratioOptionText}>
+                    <span className={css.ratioOptionTitle}>{opt.title}</span>
+                    <span className={css.ratioOptionDim}>{opt.dim}</span>
+                  </span>
+                  {isActive && (
+                    <span className={css.ratioCheck}>
+                      <CheckIcon />
+                    </span>
+                  )}
+                </button>
+              )
+            })}
+
+            <button
+              type="button"
+              role="menuitemradio"
+              aria-checked={isCustomActive}
+              aria-expanded={customOpen}
+              className={`${css.ratioOption}${isCustomActive ? ` ${css.ratioOptionActive}` : ''}`}
+              onClick={handleToggleCustom}
+            >
+              <span className={css.ratioOptionPreview}>
+                {customDims ? <RatioGlyph w={customDims.w} h={customDims.h} /> : <CustomSizeIcon />}
+              </span>
+              <span className={css.ratioOptionText}>
+                <span className={css.ratioOptionTitle}>自定义</span>
+                <span className={css.ratioOptionDim}>
+                  {customDims ? `${String(customDims.w)}×${String(customDims.h)}` : '256–4096'}
+                </span>
+              </span>
+              {isCustomActive && (
+                <span className={css.ratioCheck}>
+                  <CheckIcon />
+                </span>
+              )}
+            </button>
+
+            {customOpen && (
+              <div
+                className={css.ratioCustomPanel}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    handleApplyCustom()
+                  }
+                }}
+              >
+                <div className={css.ratioCustomInputs}>
+                  <input
+                    type="number"
+                    min={CUSTOM_SIZE_MIN}
+                    max={CUSTOM_SIZE_MAX}
+                    step={1}
+                    inputMode="numeric"
+                    aria-label="自定义宽度"
+                    className={css.ratioCustomInput}
+                    placeholder="宽"
+                    value={customW}
+                    onChange={(e) => {
+                      setCustomW(e.target.value)
+                      setCustomErr(null)
+                    }}
+                  />
+                  <span className={css.ratioCustomSep} aria-hidden="true">×</span>
+                  <input
+                    type="number"
+                    min={CUSTOM_SIZE_MIN}
+                    max={CUSTOM_SIZE_MAX}
+                    step={1}
+                    inputMode="numeric"
+                    aria-label="自定义高度"
+                    className={css.ratioCustomInput}
+                    placeholder="高"
+                    value={customH}
+                    onChange={(e) => {
+                      setCustomH(e.target.value)
+                      setCustomErr(null)
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className={css.ratioCustomApply}
+                    onClick={handleApplyCustom}
+                  >
+                    确定
+                  </button>
+                </div>
+                {customErr && <div className={css.ratioCustomErr}>{customErr}</div>}
+              </div>
+            )}
+          </div>
           <div className={css.ratioMenuFoot}>支持拖入或粘贴图片直接改图</div>
         </div>
       )}

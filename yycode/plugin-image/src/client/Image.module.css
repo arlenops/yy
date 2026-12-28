@@ -235,8 +235,12 @@
 
 .lightbox {
   position: fixed;
-  inset: 0;
+  top: var(--dsh-frame-chrome-top, 0px);
+  right: 0;
+  bottom: 0;
+  left: 0;
   z-index: 10000;
+  -webkit-app-region: no-drag;
   background: rgba(10, 13, 18, 0.72);
   backdrop-filter: blur(22px);
   display: flex;
@@ -259,15 +263,19 @@
 
 .lightboxTop {
   position: fixed;
-  top: 0;
+  top: var(--dsh-frame-chrome-top, 0px);
   left: 0;
   right: 0;
   z-index: 2;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 16px 22px 16px 96px;
+  padding: 14px 20px;
   pointer-events: none;
+}
+
+:global(html[data-platform='darwin']:not([data-fullscreen])) .lightboxTop {
+  padding: 16px 22px 16px 96px;
 }
 
 .lightboxBadge {
@@ -289,17 +297,23 @@
 
 .lightboxClose {
   pointer-events: auto;
-  width: 34px;
+  -webkit-app-region: no-drag;
   height: 34px;
-  padding: 0;
-  border-radius: 50%;
-  border: 0.5px solid rgba(255, 255, 255, 0.2);
-  background: rgba(24, 28, 36, 0.62);
+  padding: 0 13px;
+  border-radius: 999px;
+  border: 0.5px solid rgba(255, 255, 255, 0.24);
+  background: rgba(24, 28, 36, 0.72);
   backdrop-filter: blur(14px);
-  color: rgba(255, 255, 255, 0.92);
+  color: rgba(255, 255, 255, 0.95);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 6px;
   cursor: pointer;
   transition: background-color 0.15s ease, transform 0.15s ease, border-color 0.15s ease;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
@@ -327,7 +341,7 @@
 .lightboxImg {
   display: block;
   max-width: min(88vw, 1120px);
-  max-height: calc(100vh - 152px);
+  max-height: calc(100vh - var(--dsh-frame-chrome-top, 0px) - 152px);
   border-radius: 12px;
   object-fit: contain;
   transform-origin: center center;
@@ -509,7 +523,7 @@
   right: 0;
   bottom: calc(100% + 8px);
   z-index: 60;
-  width: 216px;
+  width: 248px;
   padding: 6px;
   border-radius: 12px;
   background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1, #ffffff));
@@ -519,6 +533,16 @@
   flex-direction: column;
   gap: 2px;
   box-sizing: border-box;
+}
+
+.ratioList {
+  max-height: 300px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-right: 2px;
 }
 
 :global(html.dark) .ratioMenu {
@@ -616,4 +640,87 @@
   border-top: 0.5px solid var(--dsw-alias-border-l2, rgba(15, 23, 42, 0.08));
   font-size: 11px;
   color: var(--dsw-alias-label-tertiary, #94a3b8);
+}
+
+.ratioCustomPanel {
+  padding: 8px;
+  margin-top: 2px;
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-1, rgba(15, 23, 42, 0.03));
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(15, 23, 42, 0.1));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+:global(html.dark) .ratioCustomPanel {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+.ratioCustomInputs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ratioCustomInput {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--dsw-alias-border-l3, rgba(15, 23, 42, 0.16));
+  background: var(--dsw-alias-bg-layer-2, #ffffff);
+  color: var(--dsw-alias-label-primary, #0f172a);
+  font-family: inherit;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  outline: none;
+  box-sizing: border-box;
+}
+
+.ratioCustomInput:focus {
+  border-color: #10b981;
+}
+
+:global(html.dark) .ratioCustomInput {
+  background: rgba(15, 23, 42, 0.48);
+  border-color: rgba(255, 255, 255, 0.16);
+  color: #f1f5f9;
+}
+
+.ratioCustomSep {
+  font-size: 12px;
+  color: var(--dsw-alias-label-tertiary, #94a3b8);
+  flex: none;
+}
+
+.ratioCustomApply {
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: #10b981;
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  flex: none;
+}
+
+.ratioCustomApply:hover {
+  background: #059669;
+}
+
+.ratioCustomErr {
+  font-size: 11px;
+  line-height: 1.35;
+  color: #ef4444;
+}
+
+:global(html.dark) .ratioCustomErr {
+  color: #fca5a5;
 }

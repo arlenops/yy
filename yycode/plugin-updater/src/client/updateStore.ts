@@ -36,8 +36,8 @@ export interface UpdaterStoreSnapshot {
 }
 
 export const INITIAL_STATUS: ClientUpdateStatus = {
-  currentVersion: '1.1.1',
-  latestVersion: '1.1.1',
+  currentVersion: '1.1.2',
+  latestVersion: '1.1.2',
   minVersion: '1.0.0',
   hasUpdate: false,
   force: false,

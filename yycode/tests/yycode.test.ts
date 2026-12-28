@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { verifyCallbackState } from '../plugin-auth/src/index.ts'
-import { detectImageMime, isDedicatedImagesApiModel, mimeToExt } from '../plugin-image/src/index.ts'
-import { extractApiErrorMessage, groupToProvider, isAuxiliaryPrompt, parseSseData, sanitizeSystemPrompt, ThinkTagSplitter, YycodeLlmAdapter } from '../plugin-llm/src/index.ts'
+import { buildImageEditFormData, detectImageMime, isDedicatedImagesApiModel, mimeToExt, normalizeImageSize } from '../plugin-image/src/index.ts'
+import { extractApiErrorMessage, findLastHumanUserMessage, groupToProvider, isAuxiliaryPrompt, parseSseData, readStoredAttachmentImage, sanitizeSystemPrompt, stripSystemReminders, ThinkTagSplitter, YycodeLlmAdapter } from '../plugin-llm/src/index.ts'
 import { createUpdaterStore, INITIAL_STATUS } from '../plugin-updater/src/client/updateStore.ts'
 import { compareSemver, isAllowedDownloadUrl, sanitizeInstallerFilename } from '../plugin-updater/src/index.ts'
 
@@ -241,5 +241,298 @@ describe('yycode plugin helpers', () => {
     } finally {
       unsubscribe()
     }
+  })
+
+  it('reads StoredImageAttachment using data and ref.mediaType and rejects empty bytes', async () => {
+    const sampleBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])
+    const ref = {
+      attachmentId: 'sha256:abc' as never,
+      mediaType: 'image/png' as const,
+      bytes: sampleBytes.byteLength,
+      width: 1,
+      height: 1,
+      name: 'dog.png',
+    }
+    const img = await readStoredAttachmentImage(
+      { readImage: async () => ({ ref, data: sampleBytes }) },
+      ref,
+    )
+    assert.deepEqual(img.bytes, sampleBytes)
+    assert.equal(img.mimeType, 'image/png')
+    assert.equal(img.name, 'dog.png')
+
+    await assert.rejects(
+      () => readStoredAttachmentImage(
+        { readImage: async () => ({ ref, data: new Uint8Array(0) }) },
+        ref,
+      ),
+      /参考图数据为空/,
+    )
+  })
+
+  it('passes stored.data reference images through stream() in yycode-draw mode', async () => {
+    const sampleBytes = new Uint8Array([137, 80, 78, 71, 1, 2, 3, 4])
+    const ref = {
+      attachmentId: 'sha256:def' as never,
+      mediaType: 'image/jpeg' as const,
+      bytes: sampleBytes.byteLength,
+      width: 1024,
+      height: 1024,
+      name: 'golden.jpg',
+    }
+    let captured: { model: string; prompt: string; referenceImages?: ReadonlyArray<{ bytes: Uint8Array; mimeType: string; name?: string }> } | undefined
+    const fakeCtx = {
+      get: (key: string) => (key === 'attachments'
+        ? { readImage: async () => ({ ref, data: sampleBytes }) }
+        : undefined),
+      yycodeImage: {
+        getPreferredSize: () => '1024x1024' as const,
+        generateAndSave: async (params: typeof captured) => {
+          captured = params
+          return {
+            images: [{
+              id: 'img_1',
+              fileName: 'img_1.png',
+              url: '/api/yycode/images/file/s1/img_1.png',
+              mimeType: 'image/png',
+              model: 'gpt-image-2.6-sunburst',
+              size: '1024x1024' as const,
+            }],
+          }
+        },
+      },
+      yycodeAuth: {
+        apiBaseUrl: 'https://example.invalid',
+        buildStatus: () => ({ authenticated: true }),
+      },
+      emit: () => undefined,
+    }
+    const adapter = new YycodeLlmAdapter(fakeCtx as never)
+    const chunks = []
+    for await (const chunk of adapter.stream({
+      provider: 'yycode-draw',
+      model: 'gpt-image-2.6-sunburst',
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'image', attachment: ref },
+          { type: 'text', text: '再加一只狗上去' },
+        ],
+      }],
+    } as never)) {
+      chunks.push(chunk)
+    }
+
+    assert.ok(captured)
+    assert.equal(captured.prompt, '再加一只狗上去')
+    assert.equal(captured.referenceImages?.length, 1)
+    assert.deepEqual(captured.referenceImages?.[0]?.bytes, sampleBytes)
+    assert.equal(captured.referenceImages?.[0]?.mimeType, 'image/jpeg')
+    assert.equal(captured.referenceImages?.[0]?.name, 'golden.jpg')
+    const combined = chunks.map((c) => ('text' in c ? c.text : '')).join('')
+    assert.equal(combined.includes('"error"'), false)
+    assert.equal(combined.includes('img_1.png'), true)
+  })
+
+  it('builds valid FormData for single and multi image edits and normalizes filenames', () => {
+    const pngBytes = new Uint8Array([137, 80, 78, 71])
+    const single = buildImageEditFormData({
+      model: 'gpt-image-2.6-sunburst',
+      prompt: '再加一只狗上去',
+      size: '1024x1024',
+      refs: [{ bytes: pngBytes, mimeType: 'image/png', name: 'photo.heic' }],
+    })
+    assert.equal(single.get('model'), 'gpt-image-2.6-sunburst')
+    assert.equal(single.get('image[]'), null)
+    const singleFile = single.get('image') as File
+    assert.ok(singleFile instanceof File)
+    assert.equal(singleFile.name, 'photo.png')
+    assert.equal(singleFile.type, 'image/png')
+
+    const multi = buildImageEditFormData({
+      model: 'gpt-image-2.6-sunburst',
+      prompt: '合成两只狗',
+      size: '1536x1024',
+      refs: [
+        { bytes: pngBytes, mimeType: 'image/png' },
+        { bytes: new Uint8Array([255, 216, 255]), mimeType: 'image/jpeg', name: 'second.jpeg' },
+      ],
+    })
+    assert.equal(multi.get('image'), null)
+    const multiFiles = multi.getAll('image[]') as File[]
+    assert.equal(multiFiles.length, 2)
+    assert.equal(multiFiles[0]?.name, 'ref_0.png')
+    assert.equal(multiFiles[1]?.name, 'second.jpeg')
+
+    assert.throws(
+      () => buildImageEditFormData({
+        model: 'gpt-image-2.6-sunburst',
+        prompt: 'bad',
+        size: '1024x1024',
+        refs: [{ bytes: undefined as unknown as Uint8Array, mimeType: 'image/png' }],
+      }),
+      /参考图数据无效/,
+    )
+    assert.throws(
+      () => buildImageEditFormData({
+        model: 'gpt-image-2.6-sunburst',
+        prompt: 'empty',
+        size: '1024x1024',
+        refs: [{ bytes: new Uint8Array(0), mimeType: 'image/png' }],
+      }),
+      /参考图数据无效/,
+    )
+  })
+
+  it('normalizes auto, presets, and custom image sizes and omits size field for auto', () => {
+    assert.equal(normalizeImageSize('auto'), 'auto')
+    assert.equal(normalizeImageSize(' AUTO '), 'auto')
+    assert.equal(normalizeImageSize('1536x1152'), '1536x1152')
+    assert.equal(normalizeImageSize('2048x1152'), '2048x1152')
+    assert.equal(normalizeImageSize('2560x1440'), '2560x1440')
+    assert.equal(normalizeImageSize('3840x2160'), '3840x2160')
+    assert.equal(normalizeImageSize('1280 × 720'), '1280x720')
+    assert.equal(normalizeImageSize('256x256'), '256x256')
+    assert.equal(normalizeImageSize('4096x4096'), '4096x4096')
+    assert.equal(normalizeImageSize('100x100', '1024x1024'), '1024x1024')
+    assert.equal(normalizeImageSize('5000x5000', '1024x1024'), '1024x1024')
+    assert.equal(normalizeImageSize('abc', '1024x1024'), '1024x1024')
+
+    const bytes = new Uint8Array([137, 80, 78, 71])
+    const autoForm = buildImageEditFormData({
+      model: 'gpt-image-2.6-sunburst',
+      prompt: 'auto size',
+      size: 'auto',
+      refs: [{ bytes, mimeType: 'image/png', name: 'a.png' }],
+    })
+    assert.equal(autoForm.get('size'), null)
+
+    const hdForm = buildImageEditFormData({
+      model: 'gpt-image-2.6-sunburst',
+      prompt: 'hd size',
+      size: '2560x1440',
+      refs: [{ bytes, mimeType: 'image/png', name: 'a.png' }],
+    })
+    assert.equal(hdForm.get('size'), '2560x1440')
+  })
+
+  it('selects real human user message and strips system-reminder blocks for yycode-draw', async () => {
+    assert.equal(
+      stripSystemReminders('<system-reminder>\nCurrent time: 2026-12-29\n</system-reminder>\n\n画一个电商主图，卖西瓜的'),
+      '画一个电商主图，卖西瓜的',
+    )
+    assert.equal(
+      stripSystemReminders('<system-reminder>\nonly meta\n</system-reminder>'),
+      '',
+    )
+
+    const sampleBytes = new Uint8Array([137, 80, 78, 71, 9, 8, 7])
+    const ref = {
+      attachmentId: 'sha256:melon' as never,
+      mediaType: 'image/png' as const,
+      bytes: sampleBytes.byteLength,
+      width: 1024,
+      height: 1024,
+      name: 'base.png',
+    }
+    const messages = [
+      { role: 'system', content: [{ type: 'text', text: 'You are assistant' }], source: { kind: 'system-prompt' } },
+      {
+        role: 'user',
+        content: [{ type: 'text', text: '<system-reminder>\nCurrent runtime context: workspace\n</system-reminder>' }],
+        source: { kind: 'runtime-context', form: 'snapshot', sections: [] },
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'image', attachment: ref },
+          { type: 'text', text: '画一个电商主图，卖西瓜的' },
+        ],
+        source: { kind: 'user' },
+      },
+      {
+        role: 'user',
+        content: [{ type: 'text', text: '<system-reminder>\nCurrent time: 2026-12-29 00:10:00\n</system-reminder>' }],
+        source: { kind: 'time-context', form: 'snapshot', sections: [] },
+      },
+      {
+        role: 'user',
+        content: [{ type: 'text', text: '<system-reminder>\nToday is Tuesday.\n</system-reminder>' }],
+        source: { kind: 'latest-reminder', form: 'snapshot', sections: [] },
+      },
+    ]
+
+    const picked = findLastHumanUserMessage(messages as never)
+    assert.ok(picked)
+    assert.equal('source' in picked ? picked.source?.kind : undefined, 'user')
+
+    let captured: { prompt: string; referenceImages?: ReadonlyArray<{ bytes: Uint8Array; mimeType: string }> } | undefined
+    const fakeCtx = {
+      get: (key: string) => (key === 'attachments'
+        ? { readImage: async () => ({ ref, data: sampleBytes }) }
+        : undefined),
+      yycodeImage: {
+        getPreferredSize: () => '1024x1024' as const,
+        generateAndSave: async (params: typeof captured) => {
+          captured = params
+          return {
+            images: [{
+              id: 'img_melon',
+              fileName: 'img_melon.png',
+              url: '/api/yycode/images/file/s1/img_melon.png',
+              mimeType: 'image/png',
+              model: 'gpt-image-2.5-sunburst',
+              size: '1024x1024' as const,
+            }],
+          }
+        },
+      },
+      yycodeAuth: {
+        apiBaseUrl: 'https://example.invalid',
+        buildStatus: () => ({ authenticated: true }),
+      },
+      emit: () => undefined,
+    }
+    const adapter = new YycodeLlmAdapter(fakeCtx as never)
+
+    // Main draw path must skip trailing synthetic messages and keep prompt + ref intact
+    for await (const _chunk of adapter.stream({
+      provider: 'yycode-draw',
+      model: 'gpt-image-2.5-sunburst',
+      messages,
+    } as never)) {
+      // consume stream
+    }
+    assert.ok(captured)
+    assert.equal(captured.prompt, '画一个电商主图，卖西瓜的')
+    assert.equal(captured.referenceImages?.length, 1)
+    assert.deepEqual(captured.referenceImages?.[0]?.bytes, sampleBytes)
+
+    // Auxiliary request with options.purpose must NOT invoke streamDraw
+    let auxCalledDraw = false
+    const auxCtx = {
+      ...fakeCtx,
+      yycodeImage: {
+        getPreferredSize: () => '1024x1024' as const,
+        generateAndSave: async () => {
+          auxCalledDraw = true
+          return { images: [] }
+        },
+      },
+    }
+    const auxAdapter = new YycodeLlmAdapter(auxCtx as never)
+    const auxChunks = []
+    for await (const chunk of auxAdapter.stream({
+      provider: 'yycode-draw',
+      model: 'gpt-image-2.5-sunburst',
+      purpose: 'timeline-report',
+      messages,
+    } as never)) {
+      auxChunks.push(chunk)
+    }
+    assert.equal(auxCalledDraw, false)
+    const auxText = auxChunks.map((c) => ('text' in c ? c.text : '')).join('')
+    assert.equal(auxText.includes('画一个电商主图，卖西瓜的'), true)
+    assert.equal(auxText.includes('system-reminder'), false)
   })
 })

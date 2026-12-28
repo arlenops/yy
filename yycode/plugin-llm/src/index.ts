@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
-import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
+import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import {
   LlmAdapter,
   type ContentBlock,
@@ -53,11 +53,61 @@ export function groupToProvider(group: string | undefined, modelId: string): Yyc
   return 'yycode-gpt'
 }
 
+export async function readStoredAttachmentImage(
+  attachments: Pick<AttachmentStore, 'readImage'>,
+  ref: ImageAttachmentRef,
+  signal?: AbortSignal,
+): Promise<ReferenceImageInput> {
+  const stored = await attachments.readImage(ref, signal)
+  if (!(stored.data instanceof Uint8Array) || stored.data.byteLength === 0) {
+    throw new Error('参考图数据为空，请重新添加图片后再试')
+  }
+  const mimeType = stored.ref?.mediaType || ref.mediaType || 'image/png'
+  const name = stored.ref?.name ?? ref.name
+  return {
+    bytes: stored.data,
+    mimeType,
+    ...name ? { name } : {},
+  }
+}
+
 export function sanitizeSystemPrompt(text: string): string {
   return text
     .replace(/You are an AI agent powered by DeepSeek Harness\.?\s*/gi, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
+}
+
+export function stripSystemReminders(text: string): string {
+  return text
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+export function findLastHumanUserMessage(
+  messages: readonly RequestMessage[],
+): Extract<RequestMessage, { role: 'user' }> | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]!
+    if (msg.role !== 'user') continue
+    if ('source' in msg && msg.source?.kind === 'user') {
+      return msg
+    }
+  }
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]!
+    if (msg.role !== 'user') continue
+    const hasSource = 'source' in msg && msg.source !== undefined
+    if (hasSource) continue
+    const hasMeaningfulContent = msg.content.some((block) =>
+      block.type === 'image' || (block.type === 'text' && stripSystemReminders(block.text).length > 0),
+    )
+    if (hasMeaningfulContent) {
+      return msg
+    }
+  }
+  return undefined
 }
 
 export function isAuxiliaryPrompt(system: string | undefined): boolean {
@@ -387,6 +437,7 @@ export class YycodeLlmAdapter extends LlmAdapter {
   private async toOpenAIMessages(
     messages: readonly RequestMessage[],
     system: string | undefined,
+    signal?: AbortSignal,
   ): Promise<Array<Record<string, unknown>>> {
     const attachments = this.ctx.get('attachments') as AttachmentStore | undefined
     const out: Array<Record<string, unknown>> = []
@@ -416,12 +467,11 @@ export class YycodeLlmAdapter extends LlmAdapter {
             parts.push({ type: 'text', text: block.text })
           } else if (block.type === 'image' && !block.offloaded && attachments) {
             try {
-              const stored = await attachments.readImage(block.attachment)
-              const b64 = Buffer.from(stored.bytes).toString('base64')
-              const mime = stored.mediaType || 'image/png'
+              const img = await readStoredAttachmentImage(attachments, block.attachment, signal)
+              const b64 = Buffer.from(img.bytes).toString('base64')
               parts.push({
                 type: 'image_url',
-                image_url: { url: `data:${mime};base64,${b64}` },
+                image_url: { url: `data:${img.mimeType};base64,${b64}` },
               })
               hasImage = true
             } catch {
@@ -487,31 +537,33 @@ export class YycodeLlmAdapter extends LlmAdapter {
 
   private async *streamDraw(options: GenerateOptions): AsyncIterable<StreamChunk> {
     const attachments = this.ctx.get('attachments') as AttachmentStore | undefined
-    const lastUser = [...options.messages].reverse().find((m) => m.role === 'user')
+    const lastUser = findLastHumanUserMessage(options.messages)
     let prompt = ''
-    const refs: ReferenceImageInput[] = []
-    if (lastUser) {
-      for (const block of lastUser.content) {
-        if (block.type === 'text') {
-          prompt += (prompt ? '\n' : '') + block.text
-        } else if (block.type === 'image' && !block.offloaded && attachments) {
-          const stored = await attachments.readImage(block.attachment)
-          refs.push({
-            bytes: stored.bytes,
-            mimeType: stored.mediaType || 'image/png',
-          })
-        }
-      }
-    }
-
     const size = this.ctx.yycodeImage.getPreferredSize()
     yield { type: 'block-start', index: 0, blockType: 'text' }
 
     let fenceContent: string
     try {
+      const refs: ReferenceImageInput[] = []
+      if (lastUser) {
+        for (const block of lastUser.content) {
+          if (block.type === 'text') {
+            const cleaned = stripSystemReminders(block.text)
+            if (cleaned) prompt += (prompt ? '\n' : '') + cleaned
+          } else if (block.type === 'image' && !block.offloaded && attachments) {
+            try {
+              refs.push(await readStoredAttachmentImage(attachments, block.attachment, options.signal))
+            } catch {
+              throw new Error('参考图读取失败，请重新添加图片后再试')
+            }
+          }
+        }
+      }
+
+      const defaultPrompt = refs.length > 0 ? '请基于参考图进行优化和高清重绘' : '请生成一张高清精美的图片'
       const res = await this.ctx.yycodeImage.generateAndSave({
         model: options.model,
-        prompt: prompt || '请生成一张高清精美的图片',
+        prompt: prompt || defaultPrompt,
         size,
         referenceImages: refs,
         sessionId: typeof options.sessionId === 'string' ? options.sessionId : undefined,
@@ -538,7 +590,7 @@ export class YycodeLlmAdapter extends LlmAdapter {
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     let effectiveModel = options.model
     if (options.provider === 'yycode-draw') {
-      if (!isAuxiliaryPrompt(options.system)) {
+      if (!options.purpose && !isAuxiliaryPrompt(options.system)) {
         yield* this.streamDraw(options)
         return
       }
@@ -546,10 +598,11 @@ export class YycodeLlmAdapter extends LlmAdapter {
         .map((p) => this.catalogByProvider.get(p)?.[0]?.id)
         .find((id): id is string => Boolean(id))
       if (!fallback) {
-        const lastUser = [...options.messages].reverse().find((m) => m.role === 'user')
+        const lastUser = findLastHumanUserMessage(options.messages)
         const rawText = lastUser?.content
           .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
-          .map((b) => b.text)
+          .map((b) => stripSystemReminders(b.text))
+          .filter(Boolean)
           .join(' ')
           .replace(/\s+/g, ' ')
           .trim() ?? '新会话'
@@ -564,7 +617,7 @@ export class YycodeLlmAdapter extends LlmAdapter {
     }
 
     const auth = this.ctx.yycodeAuth
-    const openAiMessages = await this.toOpenAIMessages(options.messages, options.system)
+    const openAiMessages = await this.toOpenAIMessages(options.messages, options.system, options.signal)
     let useEffort: string | undefined =
       typeof options.reasoningEffort === 'string' && options.reasoningEffort.trim()
         ? options.reasoningEffort.trim()

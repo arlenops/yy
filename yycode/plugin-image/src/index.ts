@@ -8,7 +8,7 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type {} from '@yycode/plugin-auth'
 
-export type ImageSizeOption = '1024x1024' | '1536x1024' | '1024x1536'
+export type ImageSizeOption = string
 
 export interface ReferenceImageInput {
   readonly bytes: Uint8Array
@@ -37,7 +37,26 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
-export const VALID_SIZES: readonly ImageSizeOption[] = ['1024x1024', '1536x1024', '1024x1536']
+export const CUSTOM_SIZE_MIN = 256
+export const CUSTOM_SIZE_MAX = 4096
+
+export const VALID_SIZES: readonly ImageSizeOption[] = [
+  'auto',
+  '1024x1024',
+  '1536x1024',
+  '1024x1536',
+  '1536x1152',
+  '1152x1536',
+  '2048x2048',
+  '2048x1152',
+  '1152x2048',
+  '2048x1536',
+  '1536x2048',
+  '2560x1440',
+  '1440x2560',
+  '3840x2160',
+  '2160x3840',
+]
 
 export function isDedicatedImagesApiModel(model: string): boolean {
   const lower = model.trim().toLowerCase()
@@ -67,6 +86,46 @@ export function mimeToExt(mime: string): string {
   return 'png'
 }
 
+function normalizeEditFilename(rawName: string | undefined, mime: string, index: number): string {
+  const expectedExt = mimeToExt(mime)
+  const trimmed = (rawName ?? '').trim()
+  if (!trimmed) return `ref_${String(index)}.${expectedExt}`
+  const dotIdx = trimmed.lastIndexOf('.')
+  const curExt = dotIdx >= 0 ? trimmed.slice(dotIdx + 1).toLowerCase() : ''
+  const matches = curExt === expectedExt || (expectedExt === 'jpg' && curExt === 'jpeg')
+  if (matches) return trimmed
+  const stem = dotIdx > 0 ? trimmed.slice(0, dotIdx) : trimmed
+  return `${stem || `ref_${String(index)}`}.${expectedExt}`
+}
+
+export function buildImageEditFormData(params: {
+  model: string
+  prompt: string
+  size: ImageSizeOption
+  refs: readonly ReferenceImageInput[]
+}): FormData {
+  const form = new FormData()
+  form.append('model', params.model)
+  form.append('prompt', params.prompt)
+  form.append('n', '1')
+  if (params.size && params.size !== 'auto') {
+    form.append('size', params.size)
+  }
+  for (let i = 0; i < params.refs.length; i++) {
+    const ref = params.refs[i]!
+    if (!(ref.bytes instanceof Uint8Array) || ref.bytes.byteLength === 0) {
+      throw new Error('参考图数据无效，请重新添加图片后再试')
+    }
+    const mime = ref.mimeType || 'image/png'
+    const fname = normalizeEditFilename(ref.name, mime, i)
+    const copy = new Uint8Array(ref.bytes.byteLength)
+    copy.set(ref.bytes)
+    const blob = new Blob([copy], { type: mime })
+    form.append(params.refs.length > 1 ? 'image[]' : 'image', blob, fname)
+  }
+  return form
+}
+
 function extToMime(fileName: string): string {
   const lower = fileName.toLowerCase()
   if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg'
@@ -80,9 +139,20 @@ function safeSegment(raw: string | undefined, fallback: string): string {
   return cleaned.slice(0, 80) || fallback
 }
 
-function normalizeSize(raw: string | undefined, fallback: ImageSizeOption): ImageSizeOption {
-  if (raw === '1024x1024' || raw === '1536x1024' || raw === '1024x1536') return raw
-  return fallback
+export function normalizeImageSize(raw: string | undefined, fallback: ImageSizeOption = '1024x1024'): ImageSizeOption {
+  const cleaned = (raw ?? '').trim().toLowerCase()
+  if (!cleaned) return fallback
+  if (cleaned === 'auto') return 'auto'
+  const normalized = cleaned.replace(/\s*[x×]\s*/g, 'x')
+  const match = /^(\d{3,4})x(\d{3,4})$/.exec(normalized)
+  if (!match) return fallback
+  const w = Number(match[1])
+  const h = Number(match[2])
+  if (!Number.isInteger(w) || !Number.isInteger(h)) return fallback
+  if (w < CUSTOM_SIZE_MIN || w > CUSTOM_SIZE_MAX || h < CUSTOM_SIZE_MIN || h > CUSTOM_SIZE_MAX) {
+    return fallback
+  }
+  return `${String(w)}x${String(h)}`
 }
 
 function extractApiError(status: number, raw: string): string {
@@ -182,7 +252,7 @@ export class YycodeImageService extends Service {
   private loadPrefs(): void {
     try {
       const parsed = JSON.parse(readFileSync(this.prefsPath, 'utf8')) as { size?: string }
-      this.preferredSize = normalizeSize(parsed.size, '1024x1024')
+      this.preferredSize = normalizeImageSize(parsed.size, '1024x1024')
     } catch {
       this.preferredSize = '1024x1024'
     }
@@ -193,7 +263,7 @@ export class YycodeImageService extends Service {
   }
 
   setPreferredSize(size: string): ImageSizeOption {
-    this.preferredSize = normalizeSize(size, this.preferredSize)
+    this.preferredSize = normalizeImageSize(size, this.preferredSize)
     try {
       writeFileSync(this.prefsPath, `${JSON.stringify({ size: this.preferredSize }, null, 2)}\n`, { mode: 0o600 })
     } catch {
@@ -260,34 +330,24 @@ export class YycodeImageService extends Service {
 
     for (let attempt = 0; attempt < 2; attempt++) {
       const { accessToken, deviceId } = await auth.getValidAccessToken(attempt === 1)
+      const editForm = refs.length > 0
+        ? buildImageEditFormData({ model, prompt, size, refs })
+        : null
       let resp: Response
       try {
-        if (refs.length > 0) {
-          const form = new FormData()
-          form.append('model', model)
-          form.append('prompt', prompt)
-          form.append('n', '1')
-          form.append('size', size)
-          for (let i = 0; i < refs.length; i++) {
-            const ref = refs[i]!
-            const mime = ref.mimeType || 'image/png'
-            const ext = mimeToExt(mime)
-            const fname = ref.name && ref.name.trim() ? ref.name.trim() : `ref_${String(i)}.${ext}`
-            const copy = new Uint8Array(ref.bytes.byteLength)
-            copy.set(ref.bytes)
-            const blob = new Blob([copy], { type: mime })
-            form.append(refs.length > 1 ? 'image[]' : 'image', blob, fname)
-          }
+        if (editForm) {
           resp = await fetch(`${baseUrl}/v1/images/edits`, {
             method: 'POST',
             headers: {
               Authorization: `Bearer ${accessToken}`,
               'X-Device-Id': deviceId,
             },
-            body: form,
+            body: editForm,
             signal: combinedSignal,
           })
         } else {
+          const genBody: Record<string, unknown> = { model, prompt, n: 1 }
+          if (size !== 'auto') genBody.size = size
           resp = await fetch(`${baseUrl}/v1/images/generations`, {
             method: 'POST',
             headers: {
@@ -295,11 +355,12 @@ export class YycodeImageService extends Service {
               'X-Device-Id': deviceId,
               'Content-Type': 'application/json',
             },
-            body: JSON.stringify({ model, prompt, n: 1, size }),
+            body: JSON.stringify(genBody),
             signal: combinedSignal,
           })
         }
       } catch (err) {
+        console.error('[yycode-image] request failed:', err)
         if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
           throw new Error('画图超时或已取消，请稍后重试')
         }
@@ -391,7 +452,7 @@ export class YycodeImageService extends Service {
   }): Promise<GenerateAndSaveResult> {
     const prompt = params.prompt.trim()
     if (!prompt) throw new Error('请输入画面描述')
-    const size = normalizeSize(params.size, this.preferredSize)
+    const size = normalizeImageSize(params.size, this.preferredSize)
     const safeSession = safeSegment(params.sessionId, 'default')
     const sessionDir = join(this.imagesRoot, safeSession)
     mkdirSync(sessionDir, { recursive: true, mode: 0o700 })
@@ -519,8 +580,7 @@ export function apply(ctx: Context): void {
         prompt: { type: 'string', description: '详细的中文或英文画面描述' },
         size: {
           type: 'string',
-          enum: ['1024x1024', '1536x1024', '1024x1536'],
-          description: '画幅比例：1024x1024（方图）、1536x1024（横屏）、1024x1536（竖屏）',
+          description: '图片尺寸：支持 auto（自动），常用预设（如 1024x1024、1536x1024、1024x1536、1536x1152、1152x1536、2048x2048、2048x1152、1152x2048、2048x1536、1536x2048、2560x1440、1440x2560、3840x2160、2160x3840）以及自定义 宽x高（256–4096）',
         },
         model: { type: 'string', description: '可选画图模型 ID，不填则使用默认画图模型' },
         output_path: { type: 'string', description: '可选，同步保存图片到项目或本地的相对/绝对文件路径' },
@@ -562,7 +622,7 @@ export function apply(ctx: Context): void {
         const meta = {
           prompt: args.prompt,
           model,
-          size: normalizeSize(args.size, service.getPreferredSize()),
+          size: normalizeImageSize(args.size, service.getPreferredSize()),
           images: result.images,
           ...result.revisedPrompt ? { revisedPrompt: result.revisedPrompt } : {},
         }
