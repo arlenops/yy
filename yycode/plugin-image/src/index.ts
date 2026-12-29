@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { isAbsolute, join, resolve } from 'node:path'
@@ -176,6 +176,68 @@ function extractApiError(status: number, raw: string): string {
   return `生图请求失败（HTTP ${String(status)}）`
 }
 
+export interface RawImageCandidate {
+  readonly bytes: Buffer
+  readonly mimeType: string
+  readonly isThought?: boolean
+}
+
+export function stripThinkBlocks(text: string): string {
+  return text
+    .replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, '')
+    .replace(/<thought\b[^>]*>[\s\S]*?<\/thought>/gi, '')
+}
+
+function sha256HexBytes(bytes: Uint8Array): string {
+  return createHash('sha256').update(bytes).digest('hex').toLowerCase()
+}
+
+export function selectFinalGeneratedImages(
+  candidates: readonly RawImageCandidate[],
+  refs: readonly ReferenceImageInput[],
+  requestedCount = 1,
+): Array<{ bytes: Buffer; mimeType: string }> {
+  if (candidates.length === 0) return []
+  const refHashes = new Set<string>()
+  for (const ref of refs) {
+    if (ref.bytes instanceof Uint8Array && ref.bytes.byteLength > 0) {
+      refHashes.add(sha256HexBytes(ref.bytes))
+    }
+  }
+
+  // Deduplicate by SHA-256 keeping the last occurrence so ordering reflects final refinement.
+  const dedupMap = new Map<string, { bytes: Buffer; mimeType: string }>()
+  for (const item of candidates) {
+    if (item.isThought) continue
+    const digest = sha256HexBytes(item.bytes)
+    if (refHashes.has(digest)) continue
+    if (dedupMap.has(digest)) {
+      dedupMap.delete(digest)
+    }
+    dedupMap.set(digest, { bytes: item.bytes, mimeType: item.mimeType })
+  }
+
+  let selected = [...dedupMap.values()]
+  if (selected.length === 0) {
+    const nonThought = candidates.filter((item) => !item.isThought)
+    if (nonThought.length > 0) {
+      const last = nonThought[nonThought.length - 1]!
+      selected = [{ bytes: last.bytes, mimeType: last.mimeType }]
+    } else {
+      const last = candidates[candidates.length - 1]!
+      selected = [{ bytes: last.bytes, mimeType: last.mimeType }]
+    }
+  }
+
+  if (requestedCount <= 1 && selected.length > 1) {
+    return [selected[selected.length - 1]!]
+  }
+  if (requestedCount > 1 && selected.length > requestedCount) {
+    return selected.slice(selected.length - requestedCount)
+  }
+  return selected
+}
+
 function extractImagesFromText(text: string): string[] {
   const out: string[] = []
   const mdRe = /!\[[^\]]*\]\((https?:\/\/[^\s)]+|data:image\/[^\s)]+)\)/g
@@ -293,36 +355,54 @@ export class YycodeImageService extends Service {
     const combinedSignal = signal ? AbortSignal.any([signal, timeoutSig]) : timeoutSig
 
     const parsePayload = async (rawText: string): Promise<{ rawImages: Array<{ bytes: Buffer; mimeType: string }>; revisedPrompt?: string }> => {
-      const out: Array<{ bytes: Buffer; mimeType: string }> = []
+      const out: RawImageCandidate[] = []
       let revisedPrompt: string | undefined
       const val = JSON.parse(rawText) as {
         output_format?: string
-        data?: Array<{ b64_json?: string; url?: string; revised_prompt?: string; output_format?: string }>
+        data?: Array<{
+          b64_json?: string
+          url?: string
+          revised_prompt?: string
+          output_format?: string
+          thought?: boolean
+          is_thought?: boolean
+          type?: string
+          role?: string
+        }>
       }
       const items = Array.isArray(val.data) ? val.data : []
       for (const item of items) {
         if (!revisedPrompt && typeof item.revised_prompt === 'string' && item.revised_prompt.trim()) {
           revisedPrompt = item.revised_prompt.trim()
         }
+        const isThought =
+          item.thought === true ||
+          item.is_thought === true ||
+          item.type === 'thought' ||
+          item.type === 'thinking' ||
+          item.role === 'thought'
         if (typeof item.b64_json === 'string' && item.b64_json.trim()) {
           const trimmed = item.b64_json.trim()
           if (trimmed.startsWith('data:image/')) {
             const decoded = decodeDataUrl(trimmed)
-            if (decoded) out.push(decoded)
+            if (decoded) out.push({ ...decoded, isThought })
           } else {
             const mimeType = detectImageMime(trimmed, item.output_format ?? val.output_format)
-            out.push({ bytes: Buffer.from(trimmed, 'base64'), mimeType })
+            out.push({ bytes: Buffer.from(trimmed, 'base64'), mimeType, isThought })
           }
         } else if (typeof item.url === 'string' && item.url.trim()) {
           const dl = await fetch(item.url.trim(), { signal: combinedSignal })
           if (dl.ok) {
             const mimeType = (dl.headers.get('content-type') || 'image/png').split(';')[0]!.trim()
             const ab = await dl.arrayBuffer()
-            out.push({ bytes: Buffer.from(ab), mimeType })
+            out.push({ bytes: Buffer.from(ab), mimeType, isThought })
           }
         }
       }
-      return { rawImages: out, ...revisedPrompt !== undefined ? { revisedPrompt } : {} }
+      return {
+        rawImages: selectFinalGeneratedImages(out, refs, 1),
+        ...revisedPrompt !== undefined ? { revisedPrompt } : {},
+      }
     }
 
     let lastStatus = 0
@@ -423,9 +503,11 @@ export class YycodeImageService extends Service {
       choices?: Array<{ message?: { content?: string } }>
     }
     const text = fbJson.choices?.[0]?.message?.content ?? ''
-    const urls = extractImagesFromText(text)
-    const out: Array<{ bytes: Buffer; mimeType: string }> = []
-    for (const u of urls) {
+    const cleanedText = stripThinkBlocks(text)
+    const urls = extractImagesFromText(cleanedText)
+    const finalUrls = urls.length > 0 ? urls : extractImagesFromText(text)
+    const out: RawImageCandidate[] = []
+    for (const u of finalUrls) {
       if (u.startsWith('data:image/')) {
         const dec = decodeDataUrl(u)
         if (dec) out.push(dec)
@@ -437,7 +519,8 @@ export class YycodeImageService extends Service {
         }
       }
     }
-    return { rawImages: out, ...text.trim() && out.length === 0 ? { revisedPrompt: text.trim() } : {} }
+    const finalImages = selectFinalGeneratedImages(out, refs, 1)
+    return { rawImages: finalImages, ...cleanedText.trim() && finalImages.length === 0 ? { revisedPrompt: cleanedText.trim() } : {} }
   }
 
   async generateAndSave(params: {

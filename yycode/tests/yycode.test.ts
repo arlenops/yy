@@ -14,7 +14,7 @@ import {
 } from '../../apps/desktop-host/src/hot-plugins.ts'
 import { computePopoverPosition } from '../plugin-auth/src/client/popoverPosition.ts'
 import { verifyCallbackState } from '../plugin-auth/src/index.ts'
-import { buildImageEditFormData, detectImageMime, isDedicatedImagesApiModel, mimeToExt, normalizeImageSize } from '../plugin-image/src/index.ts'
+import { buildImageEditFormData, detectImageMime, isDedicatedImagesApiModel, mimeToExt, normalizeImageSize, selectFinalGeneratedImages, stripThinkBlocks } from '../plugin-image/src/index.ts'
 import { extractApiErrorMessage, findLastHumanUserMessage, groupToProvider, isAuxiliaryPrompt, parseSseData, readStoredAttachmentImage, sanitizeSystemPrompt, stripSystemReminders, ThinkTagSplitter, YycodeLlmAdapter } from '../plugin-llm/src/index.ts'
 import { createUpdaterStore, INITIAL_STATUS } from '../plugin-updater/src/client/updateStore.ts'
 import {
@@ -830,5 +830,66 @@ describe('yycode dual-track updater and hot-plugin loader', () => {
       false,
     )
     assert.deepEqual(clampedCompact, { left: 8, bottom: 12, width: 248 })
+  })
+
+  it('filters thinking drafts, echoed reference images, and duplicates when selecting final generated images', () => {
+    const draft1 = Buffer.from('draft-thin-cat')
+    const echoedRef = Buffer.from('original-fat-cat')
+    const finalImg = Buffer.from('final-thin-cat')
+
+    // Real-world edit incident: [draft, echoedRef, finalImg] with ref=echoedRef -> keeps only finalImg
+    const picked = selectFinalGeneratedImages(
+      [
+        { bytes: draft1, mimeType: 'image/png' },
+        { bytes: echoedRef, mimeType: 'image/png' },
+        { bytes: finalImg, mimeType: 'image/png' },
+      ],
+      [{ bytes: echoedRef, mimeType: 'image/png' }],
+      1,
+    )
+    assert.equal(picked.length, 1)
+    assert.deepEqual(picked[0]?.bytes, finalImg)
+
+    // Excludes explicitly marked thought images even if they appear last
+    const noThought = selectFinalGeneratedImages(
+      [
+        { bytes: finalImg, mimeType: 'image/png' },
+        { bytes: draft1, mimeType: 'image/png', isThought: true },
+      ],
+      [],
+      1,
+    )
+    assert.equal(noThought.length, 1)
+    assert.deepEqual(noThought[0]?.bytes, finalImg)
+
+    // Deduplicates identical outputs and preserves final occurrence ordering for requestedCount > 1
+    const deduped = selectFinalGeneratedImages(
+      [
+        { bytes: draft1, mimeType: 'image/png' },
+        { bytes: finalImg, mimeType: 'image/png' },
+        { bytes: draft1, mimeType: 'image/png' },
+      ],
+      [],
+      2,
+    )
+    assert.equal(deduped.length, 2)
+    assert.deepEqual(deduped[0]?.bytes, finalImg)
+    assert.deepEqual(deduped[1]?.bytes, draft1)
+
+    // Fallback when upstream only returns bytes matching the input reference
+    const onlyRef = selectFinalGeneratedImages(
+      [{ bytes: echoedRef, mimeType: 'image/png' }],
+      [{ bytes: echoedRef, mimeType: 'image/png' }],
+      1,
+    )
+    assert.equal(onlyRef.length, 1)
+    assert.deepEqual(onlyRef[0]?.bytes, echoedRef)
+
+    // stripThinkBlocks removes draft URLs inside <think>/<thought> blocks
+    const rawReply = '<think>草稿图 ![draft](https://example.com/draft.png)</think><thought>![t](https://example.com/t.png)</thought>完成：![final](https://example.com/final.png)'
+    const cleaned = stripThinkBlocks(rawReply)
+    assert.equal(cleaned.includes('draft.png'), false)
+    assert.equal(cleaned.includes('t.png'), false)
+    assert.equal(cleaned.includes('final.png'), true)
   })
 })
