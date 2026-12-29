@@ -31,7 +31,7 @@ import {
 import { resolveDesktopPaths } from './paths.ts'
 import { DesktopProjectManager } from './project-manager.ts'
 import { createDesktopSharedTextures } from './shared-texture/main.ts'
-import { DesktopHostFatalError, DesktopHostProcess, DesktopHostUncleanExitError } from './host-process.ts'
+import { DesktopHostFatalError, DesktopHostProcess, DesktopHostUncleanExitError, type DesktopHostChannel } from './host-process.ts'
 import { DesktopPlatformView, PLATFORM_IPC, platformBounds } from './platform-view.ts'
 import { installDesktopFileDrag } from './file-drag.ts'
 import { installDesktopDirectoryPicker } from './directory-picker.ts'
@@ -585,14 +585,43 @@ async function main(): Promise<void> {
   const platformView = new DesktopPlatformView(join(app.getAppPath(), 'lib', 'preload-platform-account.cjs'),
     () => locale.id === 'zh-CN' ? 'zh_CN' : 'en_US', process.platform === 'win32' || process.platform === 'linux' ? process.platform : 'darwin',
     owner => isMandatory() || updateOverlays.input(owner).blocked)
+  let hotRollbackRelaunches = 0
+  const yycodeLifecycleChannel: DesktopHostChannel = {
+    attach: () => (message: unknown): boolean => {
+      if (typeof message !== 'object' || message === null || !('type' in message)) return false
+      const payload = message as { readonly type?: unknown; readonly action?: unknown; readonly version?: unknown }
+      if (payload.type !== 'yycode-lifecycle') return false
+      if (quitting) return true
+      if (payload.action === 'relaunch') {
+        app.relaunch({ args: relaunchArguments(process.argv) })
+        quitWithoutConfirmation()
+      } else if (payload.action === 'quit-for-installer') {
+        quitWithoutConfirmation()
+      } else if (payload.action === 'hot-rollback-relaunch') {
+        if (hotRollbackRelaunches < 1) {
+          hotRollbackRelaunches += 1
+          console.warn('[yycode-hot] Rolling back failed hot-plugin boot and relaunching:', payload.version ?? 'unknown')
+          app.relaunch({ args: relaunchArguments(process.argv) })
+          quitWithoutConfirmation()
+        }
+      }
+      return true
+    },
+  }
   const backend = new DesktopBackendController((onFailure) => {
     const host = new DesktopHostProcess(resources.node, resources.dsh, activeProject, {
       inspectPort: developmentHostInspectPort(development),
-      environment: { ...hostEnvironment, DSH_CLIENT_VERSION: desktopClientVersion() },
+      environment: {
+        ...hostEnvironment,
+        DSH_CLIENT_VERSION: desktopClientVersion(),
+        YYCODE_DESKTOP_PID: String(process.pid),
+        YYCODE_APP_PACKAGED: app.isPackaged ? '1' : '0',
+        YYCODE_APP_EXEC_PATH: process.execPath,
+      },
       primaryRuntime,
       packageManager: resources,
       frameReceiverPath: resources.frameReceiverPath,
-      channels: [textures.channel],
+      channels: [textures.channel, yycodeLifecycleChannel],
       onFailure(error) {
         void textures.dispose().catch((closeError: unknown) => { console.error('Shared texture cleanup failed', closeError) })
         onFailure(error)

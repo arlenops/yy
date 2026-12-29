@@ -1,10 +1,34 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { describe, it } from 'node:test'
+import { gzipSync } from 'node:zlib'
+import {
+  confirmHotPluginBoot,
+  failHotPluginBoot,
+  readHotPluginState,
+  selectHotPluginRelease,
+  validateHotReleaseDir,
+} from '../../apps/desktop-host/src/hot-plugins.ts'
 import { verifyCallbackState } from '../plugin-auth/src/index.ts'
 import { buildImageEditFormData, detectImageMime, isDedicatedImagesApiModel, mimeToExt, normalizeImageSize } from '../plugin-image/src/index.ts'
 import { extractApiErrorMessage, findLastHumanUserMessage, groupToProvider, isAuxiliaryPrompt, parseSseData, readStoredAttachmentImage, sanitizeSystemPrompt, stripSystemReminders, ThinkTagSplitter, YycodeLlmAdapter } from '../plugin-llm/src/index.ts'
 import { createUpdaterStore, INITIAL_STATUS } from '../plugin-updater/src/client/updateStore.ts'
-import { compareSemver, isAllowedDownloadUrl, sanitizeInstallerFilename } from '../plugin-updater/src/index.ts'
+import {
+  activatePendingHotRelease,
+  buildMacSeamlessUpdateScript,
+  compareSemver,
+  HOT_REQUIRED_FILES,
+  isAllowedDownloadUrl,
+  parseAndValidateHotBundle,
+  resolveMacAppBundlePath,
+  sanitizeInstallerFilename,
+  sanitizeUpdateFilename,
+  stageHotBundleRelease,
+  type YycodeHotBundleFile,
+} from '../plugin-updater/src/index.ts'
 
 describe('yycode plugin helpers', () => {
   it('verifies browser login callback state strictly in constant time', () => {
@@ -534,5 +558,243 @@ describe('yycode plugin helpers', () => {
     const auxText = auxChunks.map((c) => ('text' in c ? c.text : '')).join('')
     assert.equal(auxText.includes('画一个电商主图，卖西瓜的'), true)
     assert.equal(auxText.includes('system-reminder'), false)
+  })
+})
+
+function buildSampleHotFiles(version = '1.1.4'): Record<string, YycodeHotBundleFile> {
+  const map: Record<string, YycodeHotBundleFile> = {}
+  const pkgNameMap: Record<string, string> = {
+    'bundle-yycode': '@yycode/bundle-yycode',
+    'plugin-brand': '@yycode/plugin-brand',
+    'plugin-auth': '@yycode/plugin-auth',
+    'plugin-image': '@yycode/plugin-image',
+    'plugin-llm': '@yycode/plugin-llm',
+    'plugin-updater': '@yycode/plugin-updater',
+  }
+  for (const relPath of HOT_REQUIRED_FILES) {
+    const dirName = relPath.split('/')[0] ?? ''
+    let body = `// stub ${relPath} v${version}\nexport const name = ${JSON.stringify(dirName)};\n`
+    if (relPath.endsWith('/package.json')) {
+      body = `${JSON.stringify({ name: pkgNameMap[dirName], version }, null, 2)}\n`
+    } else if (relPath.endsWith('.yml')) {
+      body = '[]\n'
+    }
+    const buf = Buffer.from(body, 'utf8')
+    map[relPath] = {
+      sha256: createHash('sha256').update(buf).digest('hex').toLowerCase(),
+      contentBase64: buf.toString('base64'),
+    }
+  }
+  return map
+}
+
+function makeHotGz(
+  version: string,
+  minBaseVersion: string,
+  files: Record<string, YycodeHotBundleFile>,
+): { gz: Buffer; sha256: string } {
+  const raw = Buffer.from(JSON.stringify({ schemaVersion: 1, version, minBaseVersion, files }), 'utf8')
+  const gz = gzipSync(raw)
+  return { gz, sha256: createHash('sha256').update(gz).digest('hex').toLowerCase() }
+}
+
+describe('yycode dual-track updater and hot-plugin loader', () => {
+  it('validates hot update filenames separately from full installers', () => {
+    assert.equal(
+      sanitizeUpdateFilename('https://yycode.dkai.top/downloads/yycode-hot-1.1.4.yyhot.gz', 'darwin', 'hot'),
+      'yycode-hot-1.1.4.yyhot.gz',
+    )
+    assert.equal(
+      sanitizeUpdateFilename('https://yycode.dkai.top/downloads/YYcode-1.1.4.dmg', 'darwin', 'hot'),
+      null,
+    )
+    assert.equal(
+      sanitizeUpdateFilename('https://yycode.dkai.top/downloads/../evil.yyhot.gz', 'darwin', 'hot'),
+      null,
+    )
+    assert.equal(
+      sanitizeInstallerFilename('https://yycode.dkai.top/downloads/YYcode-1.1.4-win-x64.exe', 'win32'),
+      'YYcode-1.1.4-win-x64.exe',
+    )
+  })
+
+  it('parses, validates, stages, and activates valid hot bundles while rejecting tampered inputs', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'yycode-hot-stage-'))
+    try {
+      const files = buildSampleHotFiles('1.1.4')
+      const { gz, sha256 } = makeHotGz('1.1.4', '1.1.3', files)
+      const parsed = parseAndValidateHotBundle(gz, '1.1.4')
+      assert.equal(parsed.version, '1.1.4')
+
+      // Path traversal must be rejected
+      const badTraversal = makeHotGz('1.1.4', '1.1.3', {
+        ...files,
+        'plugin-brand/../../evil.js': files['plugin-brand/lib/index.js']!,
+      })
+      assert.throws(() => parseAndValidateHotBundle(badTraversal.gz, '1.1.4'), /非法路径/)
+
+      // Missing required file must be rejected
+      const missingFiles = { ...files }
+      delete missingFiles['plugin-updater/lib/client.js']
+      const badMissing = makeHotGz('1.1.4', '1.1.3', missingFiles)
+      assert.throws(() => parseAndValidateHotBundle(badMissing.gz, '1.1.4'), /缺少必需文件/)
+
+      // File checksum mismatch must be rejected
+      const badFileSha = makeHotGz('1.1.4', '1.1.3', {
+        ...files,
+        'plugin-llm/lib/index.js': {
+          sha256: '0'.repeat(64),
+          contentBase64: files['plugin-llm/lib/index.js']!.contentBase64,
+        },
+      })
+      assert.throws(() => parseAndValidateHotBundle(badFileSha.gz, '1.1.4'), /SHA-256/)
+
+      const gzPath = join(root, 'yycode-hot-1.1.4.yyhot.gz')
+      writeFileSync(gzPath, gz)
+      const hotRoot = join(root, 'hot-plugins')
+
+      // Outer sha256 mismatch rejected
+      await assert.rejects(
+        () => stageHotBundleRelease(hotRoot, gzPath, 'f'.repeat(64), '1.1.4', '1.1.3'),
+        /SHA-256/,
+      )
+      // Base version below minBaseVersion rejected
+      await assert.rejects(
+        () => stageHotBundleRelease(hotRoot, gzPath, sha256, '1.1.4', '1.1.2'),
+        /底座版本/,
+      )
+
+      const staged = await stageHotBundleRelease(hotRoot, gzPath, sha256, '1.1.4', '1.1.3')
+      assert.equal(validateHotReleaseDir(staged.releaseDir), true)
+      activatePendingHotRelease(hotRoot, staged.version, staged.minBaseVersion)
+
+      const state = readHotPluginState(hotRoot)
+      assert.equal(state.pendingVersion, '1.1.4')
+      assert.equal(state.bootAttempts, 0)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('enforces hot-plugin boot confirmation, boot-loop rollback, immediate failure rollback, and base retirement', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'yycode-hot-state-'))
+    try {
+      const hotRoot = join(root, 'hot-plugins')
+      const stageVer = async (ver: string) => {
+        const files = buildSampleHotFiles(ver)
+        const { gz, sha256 } = makeHotGz(ver, '1.1.3', files)
+        const gzPath = join(root, `hot-${ver}.yyhot.gz`)
+        writeFileSync(gzPath, gz)
+        return stageHotBundleRelease(hotRoot, gzPath, sha256, ver, '1.1.3')
+      }
+
+      // 1.1.4 staged and confirmed active
+      await stageVer('1.1.4')
+      activatePendingHotRelease(hotRoot, '1.1.4', '1.1.3')
+      const sel1 = selectHotPluginRelease(hotRoot, '1.1.3')
+      assert.ok(sel1)
+      assert.equal(sel1.version, '1.1.4')
+      assert.equal(sel1.isPending, true)
+      assert.equal(readHotPluginState(hotRoot).bootAttempts, 1)
+      confirmHotPluginBoot(hotRoot, '1.1.4')
+      assert.equal(readHotPluginState(hotRoot).activeVersion, '1.1.4')
+      assert.equal(readHotPluginState(hotRoot).pendingVersion, null)
+      assert.equal(readHotPluginState(hotRoot).bootAttempts, 0)
+
+      // 1.1.5 pending crashes twice without confirm -> auto rollback to active 1.1.4
+      await stageVer('1.1.5')
+      activatePendingHotRelease(hotRoot, '1.1.5', '1.1.3')
+      assert.equal(selectHotPluginRelease(hotRoot, '1.1.3')?.version, '1.1.5')
+      assert.equal(selectHotPluginRelease(hotRoot, '1.1.3')?.version, '1.1.5')
+      const fallbackSel = selectHotPluginRelease(hotRoot, '1.1.3')
+      assert.ok(fallbackSel)
+      assert.equal(fallbackSel.version, '1.1.4')
+      assert.equal(readHotPluginState(hotRoot).failedVersions.includes('1.1.5'), true)
+      confirmHotPluginBoot(hotRoot, '1.1.4')
+
+      // 1.1.6 fails immediately via failHotPluginBoot -> next boot falls back to 1.1.4
+      await stageVer('1.1.6')
+      activatePendingHotRelease(hotRoot, '1.1.6', '1.1.3')
+      assert.equal(selectHotPluginRelease(hotRoot, '1.1.3')?.version, '1.1.6')
+      failHotPluginBoot(hotRoot, '1.1.6')
+      assert.equal(selectHotPluginRelease(hotRoot, '1.1.3')?.version, '1.1.4')
+      assert.equal(readHotPluginState(hotRoot).failedVersions.includes('1.1.6'), true)
+      confirmHotPluginBoot(hotRoot, '1.1.4')
+
+      // Newer full installer (base 1.2.0) retires older active hot release (1.1.4)
+      assert.equal(selectHotPluginRelease(hotRoot, '1.2.0'), null)
+      assert.equal(readHotPluginState(hotRoot).activeVersion, null)
+      assert.equal(existsSync(join(hotRoot, 'releases', '1.1.4')), false)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('resolves writable macOS app bundles safely and builds injection-free seamless update script', () => {
+    assert.equal(
+      resolveMacAppBundlePath('/Applications/YYcode.app/Contents/MacOS/YYcode', false).ok,
+      false,
+    )
+    assert.equal(
+      resolveMacAppBundlePath('/Volumes/YYcode 1.1.2/YYcode.app/Contents/MacOS/YYcode', true).ok,
+      false,
+    )
+    assert.equal(
+      resolveMacAppBundlePath('/private/var/folders/x/T/AppTranslocation/ABC/d/YYcode.app/Contents/MacOS/YYcode', true).ok,
+      false,
+    )
+
+    const sandbox = mkdtempSync(join(tmpdir(), 'yycode-app-bundle-'))
+    try {
+      const appDir = join(sandbox, 'YYcode.app')
+      const binPath = join(appDir, 'Contents', 'MacOS', 'YYcode')
+      mkdirSync(dirname(binPath), { recursive: true })
+      writeFileSync(binPath, '')
+      const writable = resolveMacAppBundlePath(binPath, true)
+      assert.equal(writable.ok, true)
+      if (writable.ok) {
+        assert.equal(writable.appPath, appDir)
+      }
+
+      if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+        chmodSync(appDir, 0o555)
+        try {
+          assert.equal(resolveMacAppBundlePath(binPath, true).ok, false)
+        } finally {
+          chmodSync(appDir, 0o755)
+        }
+      }
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true })
+    }
+
+    const script = buildMacSeamlessUpdateScript()
+    assert.equal(script.includes('hdiutil attach "$DMG_PATH" -nobrowse -readonly -mountpoint "$MOUNT_POINT"'), true)
+    assert.equal(script.includes('/usr/bin/ditto "$SRC_APP" "$STAGED_APP"'), true)
+    assert.equal(script.includes('com.apple.quarantine'), true)
+    assert.equal(script.includes('BACKUP_APP'), true)
+    assert.equal(script.includes('/usr/bin/open "$TARGET_APP"'), true)
+    assert.equal(script.includes('trap cleanup EXIT'), true)
+  })
+
+  it('tracks updateKind and seamlessInstallSupported in UpdaterStore', () => {
+    const store = createUpdaterStore()
+    assert.equal(store.getSnapshot().status.updateKind, 'none')
+    assert.equal(store.getSnapshot().status.seamlessInstallSupported, false)
+
+    store.setStatus({
+      ...INITIAL_STATUS,
+      hasUpdate: true,
+      updateKind: 'hot',
+      latestVersion: '1.1.4',
+      fullDownloadUrl: 'https://yycode.dkai.top/downloads/YYcode-1.1.3-mac-arm64.dmg',
+      seamlessInstallSupported: true,
+      phase: 'ready',
+    }, true)
+    const snap = store.getSnapshot()
+    assert.equal(snap.manualModalOpen, true)
+    assert.equal(snap.status.updateKind, 'hot')
+    assert.equal(snap.status.seamlessInstallSupported, true)
+    assert.equal(snap.status.fullDownloadUrl, 'https://yycode.dkai.top/downloads/YYcode-1.1.3-mac-arm64.dmg')
   })
 })

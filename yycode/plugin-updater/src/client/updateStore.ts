@@ -1,3 +1,5 @@
+export type UpdateKind = 'none' | 'hot' | 'full'
+
 export type UpdatePhase =
   | 'idle'
   | 'checking'
@@ -10,12 +12,15 @@ export type UpdatePhase =
 
 export interface ClientUpdateStatus {
   currentVersion: string
+  baseVersion: string
   latestVersion: string
   minVersion: string
   hasUpdate: boolean
+  updateKind: UpdateKind
   force: boolean
   releaseNotes: string
   downloadUrl: string
+  fullDownloadUrl: string
   sha256: string
   totalBytes: number
   downloadedBytes: number
@@ -28,6 +33,7 @@ export interface ClientUpdateStatus {
   platform: string
   arch: string
   actionHint: string | null
+  seamlessInstallSupported: boolean
 }
 
 export interface UpdaterStoreSnapshot {
@@ -36,13 +42,16 @@ export interface UpdaterStoreSnapshot {
 }
 
 export const INITIAL_STATUS: ClientUpdateStatus = {
-  currentVersion: '1.1.2',
-  latestVersion: '1.1.2',
+  currentVersion: '1.1.3',
+  baseVersion: '1.1.3',
+  latestVersion: '1.1.3',
   minVersion: '1.0.0',
   hasUpdate: false,
+  updateKind: 'none',
   force: false,
   releaseNotes: '',
   downloadUrl: '',
+  fullDownloadUrl: '',
   sha256: '',
   totalBytes: 0,
   downloadedBytes: 0,
@@ -55,6 +64,7 @@ export const INITIAL_STATUS: ClientUpdateStatus = {
   platform: '',
   arch: '',
   actionHint: null,
+  seamlessInstallSupported: false,
 }
 
 export interface UpdaterStore {

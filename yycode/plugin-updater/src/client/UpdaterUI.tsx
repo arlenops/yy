@@ -2,7 +2,7 @@ import { useEffect, useState, useSyncExternalStore } from 'react'
 import css from './Updater.module.css'
 import { type ClientUpdateStatus, updaterStore } from './updateStore.ts'
 
-export type { ClientUpdateStatus, UpdatePhase } from './updateStore.ts'
+export type { ClientUpdateStatus, UpdateKind, UpdatePhase } from './updateStore.ts'
 
 let sourceStarted = false
 let pollTimer: number | null = null
@@ -195,13 +195,14 @@ export function YycodeUpdateOverlay() {
         applyStatus({ ...updaterStore.getSnapshot().status, phase: 'error', error: out.error || '启动安装失败，请手动下载更新' })
         return
       }
-      if (out.action === 'restarting') {
-        setHint('正在启动安装程序并自动重启 YYcode…')
-        window.setTimeout(() => {
-          window.close()
-        }, 400)
+      if (out.action === 'relaunching') {
+        setHint('极速更新已就绪，正在自动重启 YYcode…')
+      } else if (out.action === 'restarting') {
+        setHint('正在后台静默升级并自动重新打开 YYcode，请稍候…')
+      } else if (out.action === 'manual_restart_required') {
+        setHint('更新已准备就绪，请手动重启客户端生效。')
       } else if (out.action === 'opened_dmg') {
-        setHint('已打开安装镜像，请将 YYcode 拖入 Applications（应用程序）覆盖替换后重新打开。')
+        setHint('当前目录无法自动写入，已打开安装镜像，请将 YYcode 拖入 Applications（应用程序）覆盖替换后重新打开。')
       }
     } finally {
       setBusy(false)
@@ -228,21 +229,27 @@ export function YycodeUpdateOverlay() {
     updaterStore.openManualModal()
   }
 
+  const isHot = snapshot.updateKind === 'hot'
+  const hotBadgeText = snapshot.totalBytes > 0 ? `极速更新 · ${formatBytes(snapshot.totalBytes)}` : '极速热更'
+  const fallbackDownloadUrl = snapshot.fullDownloadUrl || (snapshot.updateKind === 'full' ? snapshot.downloadUrl : '')
+
   if (showToastCard) {
     return (
       <div className={css.toastCard} role="dialog" aria-label="发现新版本">
         <div className={css.toastTop}>
-          <span className={css.badge}>新版本</span>
+          <span className={css.badge}>{isHot ? '极速热更' : '新版本'}</span>
           <strong className={css.toastTitle}>YYcode v{snapshot.latestVersion}</strong>
         </div>
         <p className={css.toastDesc}>
           {snapshot.releaseNotes
             ? snapshot.releaseNotes.split('\n')[0]
-            : `当前版本 v${snapshot.currentVersion}，点击即可在线下载更新。`}
+            : isHot
+              ? `仅需下载约 ${formatBytes(snapshot.totalBytes) || '200 KB'}，几秒自动重启生效。`
+              : `当前版本 v${snapshot.currentVersion}，点击即可在线下载更新。`}
         </p>
         <div className={css.toastActions}>
           <button type="button" className={css.primaryBtn} onClick={handleOpenUpdateDialog}>
-            立即在线更新
+            {isHot ? '立即极速更新' : '立即在线更新'}
           </button>
           <button type="button" className={css.ghostBtn} onClick={() => void handleDismiss()}>
             稍后提醒
@@ -259,7 +266,11 @@ export function YycodeUpdateOverlay() {
         ? `已下载 ${formatBytes(snapshot.downloadedBytes)}`
         : '准备下载…'
 
-  const installLabel = snapshot.platform === 'darwin' ? '打开安装镜像' : '重启并安装'
+  const installLabel = isHot
+    ? '立即重启生效'
+    : snapshot.seamlessInstallSupported
+      ? '立即重启并更新'
+      : '打开安装镜像'
 
   return (
     <div
@@ -316,6 +327,7 @@ export function YycodeUpdateOverlay() {
                 <span className={css.verOld}>v{snapshot.currentVersion}</span>
                 <span className={css.verArrow}>→</span>
                 <span className={css.verNew}>v{snapshot.latestVersion}</span>
+                {isHot && <span className={css.hotTag}>{hotBadgeText}</span>}
                 {isForce && <span className={css.forceTag}>必须更新</span>}
               </div>
 
@@ -340,10 +352,12 @@ export function YycodeUpdateOverlay() {
 
               {snapshot.phase === 'ready' && (
                 <div className={css.readyBox}>
-                  {snapshot.sha256 ? '✓ 安装包已下载并通过 SHA-256 完整性校验。' : '✓ 安装包已下载完成。'}
-                  {snapshot.platform === 'darwin'
-                    ? ' 点击下方按钮打开安装镜像，拖入 Applications 覆盖即可。'
-                    : ' 点击下方按钮将自动退出并启动覆盖安装。'}
+                  {snapshot.sha256 ? '✓ 更新包已下载并通过 SHA-256 完整性校验。' : '✓ 安装包已下载完成。'}
+                  {isHot
+                    ? ' 点击下方按钮将立即重启并生效（仅需 2~3 秒）。'
+                    : snapshot.seamlessInstallSupported
+                      ? ' 点击下方按钮将自动退出、静默覆盖并重新打开 YYcode。'
+                      : ' 点击下方按钮打开安装镜像，拖入 Applications 覆盖即可。'}
                 </div>
               )}
 
@@ -361,9 +375,9 @@ export function YycodeUpdateOverlay() {
         <div className={css.footer}>
           {snapshot.hasUpdate ? (
             <>
-              {snapshot.downloadUrl && (
+              {fallbackDownloadUrl && (
                 <a
-                  href={snapshot.downloadUrl}
+                  href={fallbackDownloadUrl}
                   target="_blank"
                   rel="noreferrer"
                   className={css.linkFallback}
@@ -384,7 +398,7 @@ export function YycodeUpdateOverlay() {
                     disabled={busy}
                     onClick={() => void handleDownload()}
                   >
-                    {busy ? '正在开始…' : snapshot.phase === 'error' ? '重试下载' : '立即在线更新'}
+                    {busy ? '正在开始…' : snapshot.phase === 'error' ? '重试下载' : isHot ? '立即极速更新' : '立即在线更新'}
                   </button>
                 )}
                 {snapshot.phase === 'ready' && (

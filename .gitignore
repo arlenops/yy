@@ -31,6 +31,7 @@ tmp/
 .idea
 mise.toml
 dist-exe/
+yycode/dist-hot/
 /dist/
 apps/desktop/.desktop-build/
 apps/desktop/.desktop-dev/

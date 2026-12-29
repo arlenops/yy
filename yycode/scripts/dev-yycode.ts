@@ -15,7 +15,7 @@ import { prepareDevelopmentProject } from '../../apps/desktop/scripts/developmen
 const REPO_ROOT = resolve(import.meta.dirname, '..', '..')
 const APP_ROOT = join(REPO_ROOT, 'apps', 'desktop')
 const DEV_ROOT = join(APP_ROOT, '.desktop-build', 'development')
-const YYCODE_PLUGINS = ['plugin-brand', 'plugin-auth', 'plugin-image', 'plugin-llm'] as const
+const YYCODE_PLUGINS = ['plugin-brand', 'plugin-auth', 'plugin-image', 'plugin-llm', 'plugin-updater'] as const
 
 function runSync(cmd: string, args: readonly string[], cwd: string): void {
   execFileSync(cmd, [...args], { cwd, stdio: 'inherit', env: process.env })
@@ -60,6 +60,7 @@ async function main(): Promise<void> {
     join(REPO_ROOT, 'yycode', 'plugin-auth', 'lib', 'client.js'),
     join(REPO_ROOT, 'yycode', 'plugin-image', 'lib', 'client.js'),
     join(REPO_ROOT, 'yycode', 'plugin-llm', 'lib', 'index.js'),
+    join(REPO_ROOT, 'yycode', 'plugin-updater', 'lib', 'client.js'),
   ]) {
     if (!existsSync(reqPath)) {
       throw new Error(`[yycode-dev] missing built artifact: ${reqPath}`)

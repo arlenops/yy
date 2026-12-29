@@ -1,6 +1,6 @@
 /** Launch the Desktop profile through the Web application and report its URL to Electron. */
 
-import { delimiter, isAbsolute, join } from 'node:path'
+import { delimiter, dirname, isAbsolute, join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { randomUUID } from 'node:crypto'
 import type { PluginOperationRunId } from '@deepseek-ai/dsh-plugin-manager/diagnostic'
@@ -19,7 +19,22 @@ import { installDesktopQuitInspection } from './quit-inspection.ts'
 import { installPlatformSessionPublisher } from './platform-session.ts'
 import { installOperationDiagnostics } from './operation-diagnostics.ts'
 import { DesktopAuthenticationEnd, receiveDesktopSecret } from './authentication.ts'
+import {
+  applyHotBundleOverlay,
+  confirmHotPluginBoot,
+  failHotPluginBoot,
+  installHotPluginHook,
+  readBaseAppVersion,
+  selectHotPluginRelease,
+  YYCODE_ACTIVE_HOT_VERSION_ENV,
+  YYCODE_APP_VERSION_ENV,
+  YYCODE_BASE_VERSION_ENV,
+  YYCODE_HOT_PLUGINS_DIR_ENV,
+  type HotPluginSelection,
+} from './hot-plugins.ts'
 import * as DesktopAuthentication from '@deepseek-ai/dsh-host-authentication-desktop'
+
+let activeHotBoot: { readonly hotRoot: string; readonly version: string; confirmed: boolean } | null = null
 
 async function main(): Promise<void> {
   const runId = randomUUID() as PluginOperationRunId
@@ -53,7 +68,29 @@ async function main(): Promise<void> {
   // Set before the launch-environment snapshot and profile evaluation; empty means the payload sits beside the runtime directory.
   process.env.DSH_PRIMARY_RUNTIME = process.argv[4] || join(runtimeDir, '..', 'runtime', 'primary-runtime')
   const installAnchor = join(runtimeDir, 'node_modules', '@deepseek-ai', 'dsh', 'package.json')
-  const profile = loadProfileDirectory('dsh', projectDir, installAnchor)
+  const hotPluginsRoot = process.env[YYCODE_HOT_PLUGINS_DIR_ENV]?.trim() || join(dirname(dirname(projectDir)), 'hot-plugins')
+  process.env[YYCODE_HOT_PLUGINS_DIR_ENV] = hotPluginsRoot
+  const baseVersion = readBaseAppVersion(runtimeDir)
+  process.env[YYCODE_BASE_VERSION_ENV] = baseVersion
+  let hotSelection: HotPluginSelection | null = null
+  try {
+    hotSelection = selectHotPluginRelease(hotPluginsRoot, baseVersion)
+  } catch (error) {
+    console.warn('[yycode-hot] Failed to inspect hot-plugin state; falling back to built-in plugins.', error)
+    hotSelection = null
+  }
+  if (hotSelection !== null) {
+    activeHotBoot = { hotRoot: hotPluginsRoot, version: hotSelection.version, confirmed: false }
+    installHotPluginHook(hotSelection.releaseDir, runtimeDir)
+    process.env[YYCODE_ACTIVE_HOT_VERSION_ENV] = hotSelection.version
+    process.env[YYCODE_APP_VERSION_ENV] = hotSelection.version
+  } else {
+    activeHotBoot = null
+    delete process.env.YYCODE_ACTIVE_HOT_VERSION
+    process.env[YYCODE_APP_VERSION_ENV] = baseVersion
+  }
+  const baseProfile = loadProfileDirectory('dsh', projectDir, installAnchor)
+  const profile = hotSelection === null ? baseProfile : applyHotBundleOverlay(baseProfile, hotSelection.releaseDir)
   reportSkippedBundles('dsh', profile)
   const application = runProfile({
     environment: loadLayeredEnv('dsh'),
@@ -177,11 +214,33 @@ async function main(): Promise<void> {
   const url = `${ctx.webServer.protocol}//127.0.0.1:${String(ctx.webServer.port)}/`
   const injections = ctx.webServer.collectIndexInjections(admission.peer)
   if (!canPublish()) return
+  if (hotSelection !== null) {
+    try {
+      confirmHotPluginBoot(hotPluginsRoot, hotSelection.version)
+    } catch (error) {
+      console.warn('[yycode-hot] Failed to persist boot confirmation:', error)
+    }
+    if (activeHotBoot !== null) activeHotBoot.confirmed = true
+  }
   process.send?.({ type: 'ready', url, injections }, (error) => { if (error !== null) console.error(error) })
 }
 
 if (import.meta.main) {
   main().catch((error: unknown) => {
+    const failedHot = activeHotBoot !== null && !activeHotBoot.confirmed ? activeHotBoot : null
+    if (failedHot !== null) {
+      try {
+        failHotPluginBoot(failedHot.hotRoot, failedHot.version)
+      } catch (rollbackError) {
+        console.error('[yycode-hot] Failed to persist rollback state:', rollbackError)
+      }
+      if (process.connected) {
+        process.send?.(
+          { type: 'yycode-lifecycle', action: 'hot-rollback-relaunch', version: failedHot.version },
+          (sendError) => { if (sendError !== null) console.error(sendError) },
+        )
+      }
+    }
     const message = formatFatalMessage(error)
     // The shell receives the complete inspected error here, not through stderr:
     // stderr bytes and this IPC message race, and the shell reports the first
