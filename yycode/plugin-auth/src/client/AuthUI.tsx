@@ -1,6 +1,8 @@
-import { useEffect, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { createPortal } from 'react-dom'
 import logoUrl from './assets/yycode-logo.png'
 import css from './Auth.module.css'
+import { computePopoverPosition, type PopoverPosition } from './popoverPosition.ts'
 
 export interface ClientAuthStatus {
   authenticated: boolean
@@ -355,22 +357,68 @@ function UpdateIcon() {
   )
 }
 
-function useUpdateBadge(): { hasUpdate: boolean; latestVersion: string } {
-  const [badge, setBadge] = useState<{ hasUpdate: boolean; latestVersion: string }>(() => {
-    if (typeof window === 'undefined') return { hasUpdate: false, latestVersion: '' }
-    const s = (window as unknown as { __yycodeUpdateStatus?: { hasUpdate?: boolean; latestVersion?: string } }).__yycodeUpdateStatus
-    return {
-      hasUpdate: Boolean(s?.hasUpdate),
-      latestVersion: typeof s?.latestVersion === 'string' ? s.latestVersion : '',
-    }
+function ChevronsIcon() {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="m5 6 3-3 3 3" />
+      <path d="m5 10 3 3 3-3" />
+    </svg>
+  )
+}
+
+function WalletIcon() {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1" />
+      <path d="M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4" />
+    </svg>
+  )
+}
+
+interface UpdateBadgeInfo {
+  hasUpdate: boolean
+  latestVersion: string
+  currentVersion: string
+}
+
+function readUpdateBadge(raw: unknown): UpdateBadgeInfo {
+  const s = (raw ?? {}) as { hasUpdate?: unknown; latestVersion?: unknown; currentVersion?: unknown }
+  return {
+    hasUpdate: Boolean(s.hasUpdate),
+    latestVersion: typeof s.latestVersion === 'string' ? s.latestVersion.trim() : '',
+    currentVersion: typeof s.currentVersion === 'string' ? s.currentVersion.trim() : '',
+  }
+}
+
+function useUpdateBadge(): UpdateBadgeInfo {
+  const [badge, setBadge] = useState<UpdateBadgeInfo>(() => {
+    if (typeof window === 'undefined') return { hasUpdate: false, latestVersion: '', currentVersion: '' }
+    return readUpdateBadge((window as unknown as { __yycodeUpdateStatus?: unknown }).__yycodeUpdateStatus)
   })
   useEffect(() => {
     const onStatus = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ hasUpdate?: boolean; latestVersion?: string }>).detail
-      setBadge({
-        hasUpdate: Boolean(detail?.hasUpdate),
-        latestVersion: typeof detail?.latestVersion === 'string' ? detail.latestVersion : '',
-      })
+      const detail = (ev as CustomEvent<unknown>).detail
+      setBadge(readUpdateBadge(detail))
     }
     window.addEventListener('yycode:update-status', onStatus)
     return () => { window.removeEventListener('yycode:update-status', onStatus) }
@@ -387,14 +435,61 @@ export function YycodeAccountFooter({ wide, openSettings }: YycodeAccountFooterP
   const { status } = useYycodeAuth()
   const updateBadge = useUpdateBadge()
   const [refreshing, setRefreshing] = useState(false)
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [menuPos, setMenuPos] = useState<PopoverPosition | null>(null)
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const popoverRef = useRef<HTMLDivElement | null>(null)
+  const lastMenuRefreshRef = useRef(0)
 
   const updateTitle = updateBadge.hasUpdate
     ? `发现新版本 v${updateBadge.latestVersion}（点击更新）`
     : '检查更新'
 
   const triggerCheckUpdate = () => {
+    setMenuOpen(false)
     window.dispatchEvent(new CustomEvent('yycode:check-update'))
   }
+
+  const syncMenuPosition = useCallback(() => {
+    const el = triggerRef.current
+    if (!el || typeof window === 'undefined') return
+    const rect = el.getBoundingClientRect()
+    setMenuPos(computePopoverPosition(rect, { width: window.innerWidth, height: window.innerHeight }, wide))
+  }, [wide])
+
+  useEffect(() => {
+    if (!menuOpen) return
+    syncMenuPosition()
+
+    const onPointerDown = (ev: PointerEvent) => {
+      const target = ev.target as Node | null
+      if (!target) return
+      if (triggerRef.current?.contains(target)) return
+      if (popoverRef.current?.contains(target)) return
+      setMenuOpen(false)
+    }
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setMenuOpen(false)
+    }
+    const onResize = () => {
+      syncMenuPosition()
+    }
+
+    document.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('resize', onResize)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('resize', onResize)
+    }
+  }, [menuOpen, syncMenuPosition])
+
+  useEffect(() => {
+    if (!status.authenticated && menuOpen) {
+      setMenuOpen(false)
+    }
+  }, [status.authenticated, menuOpen])
 
   if (!status.authenticated) {
     if (!wide) {
@@ -437,6 +532,20 @@ export function YycodeAccountFooter({ wide, openSettings }: YycodeAccountFooterP
   const label = status.username || '会员'
   const initial = label.slice(0, 1).toUpperCase()
 
+  const handleToggleMenu = () => {
+    if (menuOpen) {
+      setMenuOpen(false)
+      return
+    }
+    syncMenuPosition()
+    setMenuOpen(true)
+    const now = Date.now()
+    if (now - lastMenuRefreshRef.current > 5000) {
+      lastMenuRefreshRef.current = now
+      void fetchStatus(true)
+    }
+  }
+
   const handleRefresh = async () => {
     setRefreshing(true)
     try {
@@ -451,6 +560,7 @@ export function YycodeAccountFooter({ wide, openSettings }: YycodeAccountFooterP
   }
 
   const handleLogout = async () => {
+    setMenuOpen(false)
     const resp = await fetch('/api/yycode/auth/logout', {
       method: 'POST',
       credentials: 'same-origin',
@@ -458,76 +568,158 @@ export function YycodeAccountFooter({ wide, openSettings }: YycodeAccountFooterP
     if (resp.ok) setStatus((await resp.json()) as ClientAuthStatus)
   }
 
+  const handleOpenRecharge = () => {
+    setMenuOpen(false)
+    window.open(status.rechargeUrl, '_blank', 'noopener,noreferrer')
+  }
+
+  const handleOpenSettings = () => {
+    setMenuOpen(false)
+    openSettings?.()
+  }
+
+  const popover = menuOpen && menuPos && typeof document !== 'undefined'
+    ? createPortal(
+      <div
+        ref={popoverRef}
+        className={css.accountPopover}
+        role="menu"
+        aria-label="账号与功能菜单"
+        style={{
+          left: `${String(menuPos.left)}px`,
+          bottom: `${String(menuPos.bottom)}px`,
+          width: `${String(menuPos.width)}px`,
+        }}
+      >
+        <div className={css.menuHeader}>
+          <div className={css.menuUserRow}>
+            <span className={css.menuAvatar} aria-hidden="true">{initial}</span>
+            <span className={css.menuUsername} title={label}>{label}</span>
+            {updateBadge.currentVersion && (
+              <span className={css.menuVersionPill}>v{updateBadge.currentVersion}</span>
+            )}
+          </div>
+
+          <div className={css.menuBalanceCard}>
+            <div className={css.menuBalanceText}>
+              <span className={css.menuBalanceLabel}>可用积分</span>
+              <span className={css.menuBalanceValue}>{formatPts(status.balancePoints)}</span>
+            </div>
+            <button
+              type="button"
+              className={css.menuRefreshBtn}
+              title="刷新余额"
+              aria-label="刷新余额"
+              disabled={refreshing}
+              onClick={() => void handleRefresh()}
+            >
+              <RefreshIcon spinning={refreshing} />
+            </button>
+          </div>
+
+          <button
+            type="button"
+            className={css.menuRechargeBtn}
+            role="menuitem"
+            onClick={handleOpenRecharge}
+          >
+            <WalletIcon />
+            <span>充值 / 兑换积分</span>
+          </button>
+        </div>
+
+        <div className={css.menuDivider} role="separator" />
+
+        <div className={css.menuList}>
+          <button
+            type="button"
+            className={css.menuItem}
+            role="menuitem"
+            onClick={triggerCheckUpdate}
+          >
+            <span className={css.menuItemIcon}><UpdateIcon /></span>
+            <span className={css.menuItemLabel}>检查更新</span>
+            {updateBadge.hasUpdate && (
+              <span className={css.menuBadge}>
+                {updateBadge.latestVersion ? `v${updateBadge.latestVersion}` : '新版本'}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            className={css.menuItem}
+            role="menuitem"
+            onClick={handleOpenSettings}
+          >
+            <span className={css.menuItemIcon}><SettingsIcon /></span>
+            <span className={css.menuItemLabel}>系统设置</span>
+          </button>
+        </div>
+
+        <div className={css.menuDivider} role="separator" />
+
+        <div className={css.menuList}>
+          <button
+            type="button"
+            className={`${css.menuItem} ${css.menuItemDanger}`}
+            role="menuitem"
+            onClick={() => void handleLogout()}
+          >
+            <span className={css.menuItemIcon}><LogoutIcon /></span>
+            <span className={css.menuItemLabel}>退出登录</span>
+          </button>
+        </div>
+      </div>,
+      document.body,
+    )
+    : null
+
   if (!wide) {
     return (
-      <button
-        type="button"
-        className={css.compactAvatarBtn}
-        title={`${label} · 积分 ${formatPts(status.balancePoints)}（点击打开设置）`}
-        onClick={() => openSettings?.()}
-      >
-        {initial}
-      </button>
+      <>
+        <button
+          ref={triggerRef}
+          type="button"
+          className={`${css.compactAvatarBtn} ${menuOpen ? css.compactAvatarBtnOpen : ''}`}
+          title={`${label} · 积分 ${formatPts(status.balancePoints)}`}
+          aria-label="打开账号菜单"
+          aria-haspopup="menu"
+          aria-expanded={menuOpen}
+          onClick={handleToggleMenu}
+        >
+          <span>{initial}</span>
+          {updateBadge.hasUpdate && <span className={css.avatarUpdateDot} aria-hidden="true" />}
+        </button>
+        {popover}
+      </>
     )
   }
 
   return (
-    <div className={css.footerBar}>
-      <span className={css.avatar} aria-hidden="true">{initial}</span>
-      <div className={css.accountInfo}>
-        <div className={css.username} title={label}>{label}</div>
-        <div className={css.balanceRow}>
-          <span className={css.balanceLabel}>积分</span>
-          <span className={css.balanceVal}>{formatPts(status.balancePoints)}</span>
-          <button
-            type="button"
-            className={css.refreshBtn}
-            title="刷新余额"
-            aria-label="刷新余额"
-            disabled={refreshing}
-            onClick={() => void handleRefresh()}
-          >
-            <RefreshIcon spinning={refreshing} />
-          </button>
-        </div>
-      </div>
-      <div className={css.accountActions}>
-        <button
-          type="button"
-          className={css.rechargeBtn}
-          onClick={() => window.open(status.rechargeUrl, '_blank', 'noopener,noreferrer')}
-        >
-          充值
-        </button>
-        <button
-          type="button"
-          className={css.toolIconBtn}
-          title={updateTitle}
-          aria-label={updateTitle}
-          onClick={triggerCheckUpdate}
-        >
-          <UpdateIcon />
-          {updateBadge.hasUpdate && <span className={css.updateDot} aria-hidden="true" />}
-        </button>
-        <button
-          type="button"
-          className={css.toolIconBtn}
-          title="设置"
-          aria-label="设置"
-          onClick={() => openSettings?.()}
-        >
-          <SettingsIcon />
-        </button>
-        <button
-          type="button"
-          className={css.toolIconBtn}
-          title="退出登录"
-          aria-label="退出登录"
-          onClick={() => void handleLogout()}
-        >
-          <LogoutIcon />
-        </button>
-      </div>
+    <div className={css.footerWrap}>
+      <button
+        ref={triggerRef}
+        type="button"
+        className={`${css.accountTrigger} ${menuOpen ? css.accountTriggerOpen : ''}`}
+        aria-label="打开账号菜单"
+        aria-haspopup="menu"
+        aria-expanded={menuOpen}
+        onClick={handleToggleMenu}
+      >
+        <span className={css.avatarWrap} aria-hidden="true">
+          <span className={css.avatar}>{initial}</span>
+          {updateBadge.hasUpdate && <span className={css.avatarUpdateDot} />}
+        </span>
+        <span className={css.accountInfo}>
+          <span className={css.username} title={label}>{label}</span>
+          <span className={css.balanceMeta}>积分 {formatPts(status.balancePoints)}</span>
+        </span>
+        <span className={css.chevronIcon} aria-hidden="true">
+          <ChevronsIcon />
+        </span>
+      </button>
+      {popover}
     </div>
   )
 }

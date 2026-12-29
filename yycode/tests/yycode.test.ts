@@ -12,6 +12,7 @@ import {
   selectHotPluginRelease,
   validateHotReleaseDir,
 } from '../../apps/desktop-host/src/hot-plugins.ts'
+import { computePopoverPosition } from '../plugin-auth/src/client/popoverPosition.ts'
 import { verifyCallbackState } from '../plugin-auth/src/index.ts'
 import { buildImageEditFormData, detectImageMime, isDedicatedImagesApiModel, mimeToExt, normalizeImageSize } from '../plugin-image/src/index.ts'
 import { extractApiErrorMessage, findLastHumanUserMessage, groupToProvider, isAuxiliaryPrompt, parseSseData, readStoredAttachmentImage, sanitizeSystemPrompt, stripSystemReminders, ThinkTagSplitter, YycodeLlmAdapter } from '../plugin-llm/src/index.ts'
@@ -796,5 +797,38 @@ describe('yycode dual-track updater and hot-plugin loader', () => {
     assert.equal(snap.status.updateKind, 'hot')
     assert.equal(snap.status.seamlessInstallSupported, true)
     assert.equal(snap.status.fullDownloadUrl, 'https://yycode.dkai.top/downloads/YYcode-1.1.3-mac-arm64.dmg')
+  })
+
+  it('computes safe popover menu coordinates for expanded, compact, and narrow viewports', () => {
+    // Expanded sidebar: pops cleanly above the footer trigger
+    const expanded = computePopoverPosition(
+      { left: 10, right: 260, top: 720, bottom: 768, width: 250 },
+      { width: 1280, height: 800 },
+      true,
+    )
+    assert.deepEqual(expanded, { left: 10, bottom: 88, width: 250 })
+
+    // Compact sidebar: pops to the right of the avatar aligned with bottom
+    const compact = computePopoverPosition(
+      { left: 12, right: 46, top: 740, bottom: 774, width: 34 },
+      { width: 1280, height: 800 },
+      false,
+    )
+    assert.deepEqual(compact, { left: 56, bottom: 26, width: 248 })
+
+    // Narrow viewport clamping keeps menu inside left/right/bottom margins
+    const clampedWide = computePopoverPosition(
+      { left: 200, right: 320, top: 790, bottom: 820, width: 120 },
+      { width: 260, height: 800 },
+      true,
+    )
+    assert.deepEqual(clampedWide, { left: 12, bottom: 18, width: 240 })
+
+    const clampedCompact = computePopoverPosition(
+      { left: 220, right: 254, top: 760, bottom: 798, width: 34 },
+      { width: 260, height: 800 },
+      false,
+    )
+    assert.deepEqual(clampedCompact, { left: 8, bottom: 12, width: 248 })
   })
 })
