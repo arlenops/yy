@@ -92,6 +92,19 @@ let shuttingDown = false
  * development restart command. The installer handoff has its own before-quit branch.
  */
 let skipQuitConfirmation = false
+// Isolate Electron userData from upstream DeepSeek Harness so both apps can run side-by-side.
+if (
+  typeof app.setPath === 'function'
+  && typeof app.commandLine?.getSwitchValue === 'function'
+  && !app.commandLine.getSwitchValue('user-data-dir')
+) {
+  const customUserData = process.env.DSH_DESKTOP_USER_DATA_DIR?.trim()
+  const appDataDir = app.getPath('appData')
+  const targetUserData = customUserData || (appDataDir ? join(appDataDir, 'YYcode') : '')
+  if (targetUserData) {
+    app.setPath('userData', targetUserData)
+  }
+}
 let windowsLanguage: string | undefined = readDesktopLocaleCache(app.getPath('userData'))
 /**
  * Whether the backend has reached ready: false until the first ready, back to
@@ -430,6 +443,9 @@ async function main(): Promise<void> {
   const updateJournal = journalDirectory === undefined ? undefined : new DesktopUpdateJournal(journalDirectory, app.getVersion())
   const resources = runtimeResources()
   const paths = resolveDesktopPaths()
+  if (paths.home && !process.env.DSH_HOME?.trim()) {
+    process.env.DSH_HOME = paths.home
+  }
   const development = !app.isPackaged
   const primaryRuntime = development
     ? developmentPrimaryRuntime()
@@ -613,6 +629,7 @@ async function main(): Promise<void> {
       inspectPort: developmentHostInspectPort(development),
       environment: {
         ...hostEnvironment,
+        ...(paths.home ? { DSH_HOME: paths.home } : {}),
         DSH_CLIENT_VERSION: desktopClientVersion(),
         YYCODE_DESKTOP_PID: String(process.pid),
         YYCODE_APP_PACKAGED: app.isPackaged ? '1' : '0',

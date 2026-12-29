@@ -22,7 +22,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 
 const DEFAULT_API_BASE_URL = 'https://yycode.dkai.top'
-const FALLBACK_APP_VERSION = '1.1.3'
+const FALLBACK_APP_VERSION = '1.1.6'
 const INITIAL_CHECK_DELAY_MS = 8_000
 const PERIODIC_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000
 const MAX_HOT_BUNDLE_UNCOMPRESSED_BYTES = 32 * 1024 * 1024

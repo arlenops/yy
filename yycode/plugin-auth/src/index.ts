@@ -1,7 +1,8 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { dirname, join } from 'node:path'
+import { homedir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import type {} from '@deepseek-ai/dsh-host-webserver'
@@ -85,6 +86,55 @@ function renderCallbackHtml(ok: boolean, message: string): string {
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;background:#0f1216;color:#f8fafc}.card{width:min(420px,90vw);padding:32px;border-radius:18px;background:#181d24;border:1px solid rgba(255,255,255,.08);text-align:center;box-shadow:0 24px 64px rgba(0,0,0,.45)}.dot{width:48px;height:48px;border-radius:50%;margin:0 auto 16px;background:${accent}22;color:${accent};display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:700}h1{margin:0 0 10px;font-size:20px}p{margin:0;color:#94a3b8;line-height:1.6;font-size:14px}.btn{display:inline-block;margin-top:20px;padding:9px 18px;border-radius:10px;background:#10b981;color:#fff;font-size:13.5px;font-weight:600;text-decoration:none}.btn:hover{background:#059669}</style></head><body><div class="card"><div class="dot">${ok ? '✓' : '!'}</div><h1>${title}</h1><p>${message}</p>${backBtn}</div>${autoClose}</body></html>`
 }
 
+const LEGACY_SESSION_MARKER = '.session-migrated'
+
+/**
+ * Copy only the YYcode login session from legacy `~/.dsh` into the isolated `~/.yycode` home once.
+ * Never migrates conversations, workspaces, or upstream credentials, and respects logout via a marker file.
+ */
+export function migrateLegacyYycodeSession(targetHome: string, legacyHome?: string): boolean {
+  const defaultYycodeHome = resolve(join(homedir(), '.yycode'))
+  const resolvedTarget = resolve(targetHome)
+  if (legacyHome === undefined && resolvedTarget !== defaultYycodeHome) {
+    return false
+  }
+  const resolvedLegacy = resolve(legacyHome ?? join(homedir(), '.dsh'))
+  if (resolvedTarget === resolvedLegacy) {
+    return false
+  }
+  const markerPath = join(resolvedTarget, LEGACY_SESSION_MARKER)
+  if (existsSync(markerPath)) {
+    return false
+  }
+  mkdirSync(resolvedTarget, { recursive: true, mode: 0o700 })
+  const targetPath = join(resolvedTarget, 'yycode-session.json')
+  const legacyPath = join(resolvedLegacy, 'yycode-session.json')
+  let migrated = false
+  if (!existsSync(targetPath) && existsSync(legacyPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(legacyPath, 'utf8')) as Partial<PersistedSession>
+      if (
+        typeof parsed.deviceId === 'string'
+        && parsed.deviceId.length > 0
+        && typeof parsed.refreshToken === 'string'
+        && parsed.refreshToken.length > 0
+      ) {
+        const normalized: PersistedSession = {
+          deviceId: parsed.deviceId,
+          refreshToken: parsed.refreshToken,
+          username: typeof parsed.username === 'string' && parsed.username ? parsed.username : '会员',
+        }
+        writeFileSync(targetPath, `${JSON.stringify(normalized, null, 2)}\n`, { mode: 0o600 })
+        migrated = true
+      }
+    } catch {
+      // Ignore corrupt or unreadable legacy session files safely.
+    }
+  }
+  writeFileSync(markerPath, `${new Date().toISOString()}\n`, { mode: 0o600 })
+  return migrated
+}
+
 export class YycodeAuthService extends Service {
   readonly apiBaseUrl: string
   readonly portalUrl: string
@@ -106,7 +156,9 @@ export class YycodeAuthService extends Service {
     super(ctx, 'yycodeAuth')
     this.apiBaseUrl = (process.env.YYCODE_API_BASE_URL ?? DEFAULT_API_BASE_URL).replace(/\/+$/, '')
     this.portalUrl = process.env.YYCODE_PORTAL_URL ?? DEFAULT_PORTAL_URL
-    this.sessionPath = join(resolveDshHome(), 'yycode-session.json')
+    const dshHome = resolveDshHome()
+    migrateLegacyYycodeSession(dshHome)
+    this.sessionPath = join(dshHome, 'yycode-session.json')
     this.session = this.loadSession()
 
     ctx.on('dispose', () => {

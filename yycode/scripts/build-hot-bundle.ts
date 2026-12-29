@@ -79,7 +79,7 @@ function main(): void {
   const { values } = parseArgs({
     options: {
       version: { type: 'string' },
-      'min-base': { type: 'string', default: '1.1.3' },
+      'min-base': { type: 'string', default: '1.1.6' },
       out: { type: 'string', default: join(YYCODE_ROOT, 'dist-hot') },
       'skip-bundle': { type: 'boolean', default: false },
       'base-url': { type: 'string', default: 'https://yycode.dkai.top/downloads' },

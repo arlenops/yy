@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { describe, it } from 'node:test'
 import { gzipSync } from 'node:zlib'
@@ -12,8 +12,9 @@ import {
   selectHotPluginRelease,
   validateHotReleaseDir,
 } from '../../apps/desktop-host/src/hot-plugins.ts'
+import { resolveDesktopPaths } from '../../apps/desktop/src/paths.ts'
 import { computePopoverPosition } from '../plugin-auth/src/client/popoverPosition.ts'
-import { verifyCallbackState } from '../plugin-auth/src/index.ts'
+import { migrateLegacyYycodeSession, verifyCallbackState } from '../plugin-auth/src/index.ts'
 import { buildImageEditFormData, detectImageMime, isDedicatedImagesApiModel, mimeToExt, normalizeImageSize, selectFinalGeneratedImages, stripThinkBlocks } from '../plugin-image/src/index.ts'
 import { extractApiErrorMessage, findLastHumanUserMessage, groupToProvider, isAuxiliaryPrompt, parseSseData, readStoredAttachmentImage, sanitizeSystemPrompt, stripSystemReminders, ThinkTagSplitter, YycodeLlmAdapter } from '../plugin-llm/src/index.ts'
 import { createUpdaterStore, INITIAL_STATUS } from '../plugin-updater/src/client/updateStore.ts'
@@ -891,5 +892,85 @@ describe('yycode dual-track updater and hot-plugin loader', () => {
     assert.equal(cleaned.includes('draft.png'), false)
     assert.equal(cleaned.includes('t.png'), false)
     assert.equal(cleaned.includes('final.png'), true)
+  })
+
+  it('migrates only valid legacy yycode-session.json once without copying sessions or overriding logout', () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'yycode-migrate-'))
+    try {
+      // 1. Copies valid session only, never copies sessions/ and leaves legacy untouched
+      const legacy1 = join(tempRoot, 'legacy-1')
+      const target1 = join(tempRoot, 'target-1')
+      mkdirSync(join(legacy1, 'sessions'), { recursive: true })
+      writeFileSync(join(legacy1, 'sessions', 'old-chat.jsonl'), '{"msg":"secret"}\n')
+      writeFileSync(
+        join(legacy1, 'yycode-session.json'),
+        JSON.stringify({ deviceId: 'dev-1', refreshToken: 'tok-1', username: 'alice' }),
+      )
+      assert.equal(migrateLegacyYycodeSession(target1, legacy1), true)
+      assert.equal(existsSync(join(target1, '.session-migrated')), true)
+      assert.equal(existsSync(join(target1, 'sessions')), false)
+      assert.equal(existsSync(join(legacy1, 'yycode-session.json')), true)
+      assert.deepEqual(
+        JSON.parse(readFileSync(join(target1, 'yycode-session.json'), 'utf8')),
+        { deviceId: 'dev-1', refreshToken: 'tok-1', username: 'alice' },
+      )
+
+      // 2. Deleting target session (logout) does not re-import on subsequent launch
+      unlinkSync(join(target1, 'yycode-session.json'))
+      assert.equal(migrateLegacyYycodeSession(target1, legacy1), false)
+      assert.equal(existsSync(join(target1, 'yycode-session.json')), false)
+
+      // 3. Existing target session is never overwritten
+      const target2 = join(tempRoot, 'target-2')
+      mkdirSync(target2, { recursive: true })
+      writeFileSync(
+        join(target2, 'yycode-session.json'),
+        JSON.stringify({ deviceId: 'dev-new', refreshToken: 'tok-new', username: 'bob' }),
+      )
+      assert.equal(migrateLegacyYycodeSession(target2, legacy1), false)
+      assert.deepEqual(
+        JSON.parse(readFileSync(join(target2, 'yycode-session.json'), 'utf8')),
+        { deviceId: 'dev-new', refreshToken: 'tok-new', username: 'bob' },
+      )
+      assert.equal(existsSync(join(target2, '.session-migrated')), true)
+
+      // 4. Corrupt or incomplete legacy files are safely ignored
+      const legacyBad = join(tempRoot, 'legacy-bad')
+      const targetBad = join(tempRoot, 'target-bad')
+      mkdirSync(legacyBad, { recursive: true })
+      writeFileSync(join(legacyBad, 'yycode-session.json'), '{not-json')
+      assert.equal(migrateLegacyYycodeSession(targetBad, legacyBad), false)
+      assert.equal(existsSync(join(targetBad, 'yycode-session.json')), false)
+      assert.equal(existsSync(join(targetBad, '.session-migrated')), true)
+
+      const legacyIncomplete = join(tempRoot, 'legacy-incomplete')
+      const targetIncomplete = join(tempRoot, 'target-incomplete')
+      mkdirSync(legacyIncomplete, { recursive: true })
+      writeFileSync(join(legacyIncomplete, 'yycode-session.json'), JSON.stringify({ deviceId: 'dev-only' }))
+      assert.equal(migrateLegacyYycodeSession(targetIncomplete, legacyIncomplete), false)
+      assert.equal(existsSync(join(targetIncomplete, 'yycode-session.json')), false)
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('resolves desktop home to ~/.yycode by default and respects explicit DSH_HOME', () => {
+    const prevHome = process.env.DSH_HOME
+    try {
+      delete process.env.DSH_HOME
+      const defaults = resolveDesktopPaths()
+      assert.equal(defaults.home, join(homedir(), '.yycode'))
+      assert.equal(defaults.profile, join(homedir(), '.yycode', 'profiles', 'desktop'))
+      assert.equal(defaults.lock, join(homedir(), '.yycode', 'profiles', 'desktop', 'lock'))
+
+      const custom = '/tmp/yycode-custom-home-test'
+      process.env.DSH_HOME = custom
+      const overridden = resolveDesktopPaths()
+      assert.equal(overridden.home, custom)
+      assert.equal(overridden.profile, join(custom, 'profiles', 'desktop'))
+    } finally {
+      if (prevHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = prevHome
+    }
   })
 })

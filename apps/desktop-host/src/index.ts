@@ -58,6 +58,9 @@ async function main(): Promise<void> {
   }
   const runtimeDir = process.argv[2] as string
   const projectDir = process.argv[3] as string
+  if (!process.env.DSH_HOME?.trim()) {
+    process.env.DSH_HOME = dirname(dirname(projectDir))
+  }
   const { values, positionals: [pnpm, nodeBin] } = parseArgs({
     args: process.argv.slice(5),
     allowPositionals: true,
