@@ -108,6 +108,35 @@ const THINKING_CSS = `
     opacity: 0.85;
   }
 }
+[class*="brandIdentity"]:has([data-yycode-sidebar-brand-name]) {
+  height: 40px !important;
+  gap: 8px !important;
+}
+[class*="brandIdentity"]:has([data-yycode-sidebar-brand-name]) [data-yycode-brand-mark] {
+  width: 40px !important;
+  height: 40px !important;
+  margin-left: -2px;
+}
+[class*="brandName"]:has([data-yycode-sidebar-brand-name]) {
+  height: auto !important;
+  line-height: 1 !important;
+  letter-spacing: -0.025em !important;
+}
+[data-windows-titlebar] [class*="brandIdentity"]:has([data-yycode-sidebar-brand-name]) {
+  height: 34px !important;
+  gap: 7px !important;
+}
+[data-windows-titlebar] [class*="brandIdentity"]:has([data-yycode-sidebar-brand-name]) [data-yycode-brand-mark] {
+  width: 34px !important;
+  height: 34px !important;
+}
+[data-windows-titlebar] [data-yycode-sidebar-brand-name] {
+  font-size: 19px !important;
+}
+[class*="railMark"] [data-yycode-brand-mark] {
+  width: 28px !important;
+  height: 28px !important;
+}
 `
 
 function interpolate(template: string, params?: Record<string, unknown>): string {

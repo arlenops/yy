@@ -11,6 +11,7 @@ export function YycodeBrandMark({ size }: SidebarBrandMarkOwnerProps) {
       alt="YYcode"
       width={size}
       height={size}
+      data-yycode-brand-mark="1"
       className={css.mark}
       style={{ width: size, height: size }}
     />
@@ -18,7 +19,7 @@ export function YycodeBrandMark({ size }: SidebarBrandMarkOwnerProps) {
 }
 
 export function YycodeBrandName() {
-  return <span className={css.wordmark}>YYcode</span>
+  return <span data-yycode-sidebar-brand-name="1" className={css.wordmark}>YYcode</span>
 }
 
 export function YycodeHeroFrame({ hero, children }: HeroFrameOwnerProps & { children?: ReactNode }) {
