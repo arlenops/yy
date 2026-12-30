@@ -127,17 +127,30 @@ export function isAuxiliaryPrompt(system: string | undefined): boolean {
   )
 }
 
+export interface ClassifiedProviderError {
+  code: string
+  message: string
+}
+
+export function scrubProviderErrorMessage(rawMessage: string): string {
+  const msg = rawMessage.trim()
+  if (!msg) return ''
+  const lower = msg.toLowerCase()
+  if (lower.includes('newapi') || lower.includes('oneapi') || lower.includes('channel') || lower.includes('sk-')) {
+    return '服务暂时繁忙，请稍后重试'
+  }
+  return msg
+}
+
 export function extractApiErrorMessage(status: number, raw: string): string {
   try {
-    const parsed = JSON.parse(raw) as { error?: { message?: string }; msg?: string; message?: string }
-    const msg = (parsed.error?.message || parsed.msg || parsed.message || '').trim()
-    if (msg) {
-      const lower = msg.toLowerCase()
-      if (lower.includes('newapi') || lower.includes('oneapi') || lower.includes('channel') || lower.includes('sk-')) {
-        return '服务暂时繁忙，请稍后重试'
-      }
-      return msg
-    }
+    const parsed = JSON.parse(raw) as { error?: { message?: string } | string; msg?: string; message?: string }
+    const rawMsg =
+      typeof parsed.error === 'string'
+        ? parsed.error
+        : (parsed.error?.message || parsed.msg || parsed.message || '')
+    const scrubbed = scrubProviderErrorMessage(rawMsg)
+    if (scrubbed) return scrubbed
   } catch {
     // ignore JSON error
   }
@@ -146,6 +159,98 @@ export function extractApiErrorMessage(status: number, raw: string): string {
   if (status === 429) return '请求过于频繁，请稍后再试'
   if (status === 503) return '当前模型暂不可用，请切换其他模型或稍后重试'
   return `请求失败（HTTP ${String(status)}），请稍后重试`
+}
+
+export function classifyProviderError(
+  status: number | undefined,
+  raw: string,
+  errorObj?: { message?: string; type?: string; code?: string },
+): ClassifiedProviderError {
+  let rawMessage = errorObj?.message ?? ''
+  let type = errorObj?.type ?? ''
+  let errCode = errorObj?.code ?? ''
+
+  if (!rawMessage || !type || !errCode) {
+    try {
+      const parsed = JSON.parse(raw) as {
+        error?: { message?: string; type?: string; code?: string } | string
+        msg?: string
+        message?: string
+      }
+      if (typeof parsed.error === 'string') {
+        if (!rawMessage) rawMessage = parsed.error
+      } else if (parsed.error && typeof parsed.error === 'object') {
+        if (!rawMessage && typeof parsed.error.message === 'string') rawMessage = parsed.error.message
+        if (!type && typeof parsed.error.type === 'string') type = parsed.error.type
+        if (!errCode && typeof parsed.error.code === 'string') errCode = parsed.error.code
+      }
+      if (!rawMessage && typeof parsed.msg === 'string') rawMessage = parsed.msg
+      if (!rawMessage && typeof parsed.message === 'string') rawMessage = parsed.message
+    } catch {
+      // ignore JSON error
+    }
+  }
+
+  const detail = `${type} ${errCode} ${rawMessage}`.toLowerCase()
+  const isQuota =
+    status === 402
+    || detail.includes('insufficient_quota')
+    || detail.includes('quota')
+    || detail.includes('balance')
+    || detail.includes('credits')
+    || rawMessage.includes('积分不足')
+    || rawMessage.includes('额度')
+  const isRateLimit =
+    status === 429
+    || detail.includes('rate_limit')
+    || detail.includes('rate limit')
+  const isContextOverflow =
+    detail.includes('context_length_exceeded')
+    || detail.includes('context_window_exceeded')
+    || detail.includes('maximum context length')
+    || detail.includes('too long for this model')
+    || detail.includes('prompt is too long')
+    || /exceeds?.{0,40}context/.test(detail)
+
+  let code: string
+  if (status === 401) {
+    code = 'AUTH'
+  } else if (isQuota) {
+    code = 'QUOTA'
+  } else if (status === 403) {
+    code = 'AUTH'
+  } else if (isRateLimit) {
+    code = 'RATE_LIMIT'
+  } else if (isContextOverflow) {
+    code = 'CONTEXT_WINDOW_EXCEEDED'
+  } else if (status === 400 || status === 413) {
+    code = 'INVALID_REQUEST'
+  } else if (
+    status === undefined
+    || status >= 500
+    || ['api_error', 'overloaded_error', 'server_error'].includes(type.toLowerCase())
+  ) {
+    code = 'SERVER'
+  } else {
+    code = `HTTP_${String(status)}`
+  }
+
+  const scrubbed = scrubProviderErrorMessage(rawMessage)
+  let message = scrubbed
+  if (!message) {
+    if (status !== undefined) {
+      message = extractApiErrorMessage(status, raw)
+    } else if (code === 'QUOTA') {
+      message = '可用积分不足，请前往左下角充值后再试'
+    } else if (code === 'RATE_LIMIT') {
+      message = '请求过于频繁，请稍后再试'
+    } else if (code === 'CONTEXT_WINDOW_EXCEEDED') {
+      message = '当前对话内容过长，超出模型上下文限制'
+    } else {
+      message = '服务暂时繁忙，请稍后重试'
+    }
+  }
+  return { code, message }
 }
 
 function longestTagPrefixLen(text: string, tag: string): number {
@@ -209,6 +314,14 @@ export class ThinkTagSplitter {
   }
 }
 
+export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 180_000
+
+export interface ParsedSseError {
+  message: string
+  type?: string
+  code?: string
+}
+
 export interface ParsedSseChunk {
   text: string
   reasoning: string
@@ -216,6 +329,7 @@ export interface ParsedSseChunk {
   toolCalls: Array<{ index: number; id?: string; name?: string; argumentsDelta?: string }>
   finishReason?: string
   usage?: { inputTokens: number; outputTokens: number; totalTokens?: number }
+  error?: ParsedSseError
 }
 
 export function parseSseData(raw: string): ParsedSseChunk {
@@ -230,6 +344,22 @@ export function parseSseData(raw: string): ParsedSseChunk {
     return empty
   }
   const out: ParsedSseChunk = { text: '', reasoning: '', done: false, toolCalls: [] }
+  if (typeof obj.error === 'string' && obj.error.trim()) {
+    out.error = { message: obj.error.trim() }
+    return out
+  }
+  if (obj.error && typeof obj.error === 'object') {
+    const errObj = obj.error as Record<string, unknown>
+    const errMsg = typeof errObj.message === 'string' ? errObj.message.trim() : ''
+    const errType = typeof errObj.type === 'string' && errObj.type.trim() ? errObj.type.trim() : undefined
+    const errCode = typeof errObj.code === 'string' && errObj.code.trim() ? errObj.code.trim() : undefined
+    out.error = {
+      message: errMsg || errCode || errType || '模型服务返回异常',
+      ...errType ? { type: errType } : {},
+      ...errCode ? { code: errCode } : {},
+    }
+    return out
+  }
   const choices = Array.isArray(obj.choices) ? (obj.choices as Array<Record<string, unknown>>) : []
   if (choices.length > 0) {
     const ch = choices[0]!
@@ -289,15 +419,17 @@ const DEFAULT_REASONING_EFFORTS = {
 
 export class YycodeLlmAdapter extends LlmAdapter {
   private readonly ctx: Context
+  private readonly streamIdleTimeoutMs: number
   private catalogByProvider = new Map<YycodeProviderId, LlmModelInfo[]>()
   private lastProviderFingerprints = new Map<YycodeProviderId, string>()
   private catalogLoaded = false
   private lastAttemptAt = 0
   private refreshInFlight: Promise<void> | null = null
 
-  constructor(ctx: Context) {
+  constructor(ctx: Context, options?: { streamIdleTimeoutMs?: number }) {
     super()
     this.ctx = ctx
+    this.streamIdleTimeoutMs = options?.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS
     for (const p of YYCODE_PROVIDERS) {
       this.catalogByProvider.set(p, [])
       this.lastProviderFingerprints.set(p, '[]')
@@ -441,13 +573,39 @@ export class YycodeLlmAdapter extends LlmAdapter {
   ): Promise<Array<Record<string, unknown>>> {
     const attachments = this.ctx.get('attachments') as AttachmentStore | undefined
     const out: Array<Record<string, unknown>> = []
+    const leadingSystemParts: string[] = []
     if (system && system.trim()) {
       const cleaned = sanitizeSystemPrompt(system)
-      if (cleaned) out.push({ role: 'system', content: cleaned })
+      if (cleaned) leadingSystemParts.push(cleaned)
+    }
+    let startedConversation = false
+    const pendingToolImages: Array<Record<string, unknown>> = []
+
+    const flushLeadingSystem = (): void => {
+      if (leadingSystemParts.length > 0) {
+        out.push({ role: 'system', content: leadingSystemParts.join('\n\n') })
+        leadingSystemParts.length = 0
+      }
+    }
+    const flushPendingToolImages = (): void => {
+      if (pendingToolImages.length > 0) {
+        out.push({
+          role: 'user',
+          content: [
+            { type: 'text', text: '[工具返回的图片内容，请结合上方工具结果继续处理]' },
+            ...pendingToolImages,
+          ],
+        })
+        pendingToolImages.length = 0
+      }
     }
 
     for (const msg of messages) {
       const role = msg.role
+      if (role !== 'tool') {
+        flushPendingToolImages()
+      }
+
       if (role === 'system' || role === 'developer') {
         const text = sanitizeSystemPrompt(
           msg.content
@@ -455,9 +613,18 @@ export class YycodeLlmAdapter extends LlmAdapter {
             .map((b) => b.text)
             .join('\n'),
         )
-        if (text) out.push({ role: 'system', content: text })
+        if (!text) continue
+        if (!startedConversation) {
+          leadingSystemParts.push(text)
+        } else {
+          const reminder = text.replaceAll('</system-reminder>', '<\\/system-reminder>')
+          out.push({ role: 'user', content: `<system-reminder>\n${reminder}\n</system-reminder>` })
+        }
         continue
       }
+
+      flushLeadingSystem()
+      startedConversation = true
 
       if (role === 'user') {
         const parts: Array<Record<string, unknown>> = []
@@ -518,11 +685,32 @@ export class YycodeLlmAdapter extends LlmAdapter {
       }
 
       if (role === 'tool') {
-        const text = msg.content
-          .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
-          .map((b) => b.text)
-          .join('\n')
-        const callId = (msg as { toolCallId?: string; source?: { toolCallId?: string } }).toolCallId
+        const textParts: string[] = []
+        let addedImage = false
+        for (const block of msg.content) {
+          if (block.type === 'text') {
+            textParts.push(block.text)
+          } else if (block.type === 'image' && !block.offloaded && attachments) {
+            try {
+              const img = await readStoredAttachmentImage(attachments, block.attachment, signal)
+              const b64 = Buffer.from(img.bytes).toString('base64')
+              pendingToolImages.push({
+                type: 'image_url',
+                image_url: { url: `data:${img.mimeType};base64,${b64}` },
+              })
+              addedImage = true
+            } catch {
+              textParts.push('[图片读取失败]')
+            }
+          }
+        }
+        let text = textParts.join('\n')
+        if (!text && addedImage) {
+          text = '(工具返回了图片，请查看下方图片)'
+        }
+        const callId =
+          (msg as { toolCallId?: string; source?: { callId?: string; toolCallId?: string } }).toolCallId
+          ?? (msg as { source?: { callId?: string; toolCallId?: string } }).source?.callId
           ?? (msg as { source?: { toolCallId?: string } }).source?.toolCallId
           ?? ''
         out.push({
@@ -532,6 +720,8 @@ export class YycodeLlmAdapter extends LlmAdapter {
         })
       }
     }
+    flushPendingToolImages()
+    flushLeadingSystem()
     return out
   }
 
@@ -635,204 +825,442 @@ export class YycodeLlmAdapter extends LlmAdapter {
 
     try {
       for (let retry = 0; retry < 3; retry++) {
-        const { accessToken, deviceId } = await auth.getValidAccessToken(refreshed)
-        const payload: Record<string, unknown> = {
-          model: effectiveModel,
-          messages: openAiMessages,
-          stream: true,
-        }
-        if (options.temperature !== undefined) payload.temperature = options.temperature
-        if (options.maxTokens !== undefined) payload.max_tokens = options.maxTokens
-        if (options.stop && options.stop.length > 0) payload.stop = options.stop
-        if (useEffort) payload.reasoning_effort = useEffort
-        if (tools && tools.length > 0) payload.tools = tools
-
-        const resp = await fetch(`${auth.apiBaseUrl}/v1/chat/completions`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            'X-Device-Id': deviceId,
-            Accept: 'text/event-stream',
-            'Accept-Encoding': 'identity',
-            'Cache-Control': 'no-cache',
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify(payload),
-          signal: options.signal,
-        })
-
-        if (resp.status === 401 && !refreshed) {
-          refreshed = true
-          continue
-        }
-        if (!resp.ok) {
-          const rawErr = await resp.text().catch(() => '')
-          if (resp.status === 400 && useEffort) {
-            const lower = rawErr.toLowerCase()
-            if (lower.includes('reasoning') || lower.includes('effort') || lower.includes('unknown')) {
-              useEffort = undefined
-              continue
-            }
-          }
+        if (options.signal?.aborted) {
           yield {
             type: 'finish',
             reason: {
-              kind: 'error',
-              failure: {
-                message: extractApiErrorMessage(resp.status, rawErr),
-                code: resp.status === 401 ? 'AUTH' : resp.status === 429 ? 'RATE_LIMIT' : 'PROVIDER_ERROR',
-                status: resp.status,
-              },
+              kind: 'aborted',
+              failure: { code: 'ABORTED', message: '请求已取消' },
             },
           }
           return
         }
 
-        const contentType = (resp.headers.get('content-type') ?? '').toLowerCase()
-        const splitter = new ThinkTagSplitter()
-
-        let nextIdx = 0
-        let textIdx: number | null = null
-        let textBuf = ''
-        let reasoningIdx: number | null = null
-        let reasoningBuf = ''
-        const toolStates = new Map<number, { blockIdx: number; id: string; name: string; args: string }>()
-        let latestUsage: { inputTokens: number; outputTokens: number; totalTokens?: number } | undefined
-
-        const openReasoning = function* (): Generator<StreamChunk> {
-          if (reasoningIdx === null) {
-            reasoningIdx = nextIdx++
-            yield { type: 'block-start', index: reasoningIdx, blockType: 'reasoning' }
+        const attemptController = new AbortController()
+        let idleTimedOut = false
+        let idleTimer: ReturnType<typeof setTimeout> | undefined
+        const clearIdleTimer = (): void => {
+          if (idleTimer !== undefined) {
+            clearTimeout(idleTimer)
+            idleTimer = undefined
           }
         }
-        const openText = function* (): Generator<StreamChunk> {
-          if (textIdx === null) {
-            textIdx = nextIdx++
-            yield { type: 'block-start', index: textIdx, blockType: 'text' }
+        const resetIdleTimer = (): void => {
+          clearIdleTimer()
+          if (this.streamIdleTimeoutMs > 0 && Number.isFinite(this.streamIdleTimeoutMs)) {
+            idleTimer = setTimeout(() => {
+              idleTimedOut = true
+              attemptController.abort()
+            }, this.streamIdleTimeoutMs)
           }
         }
+        const onExternalAbort = (): void => {
+          attemptController.abort()
+        }
+        options.signal?.addEventListener('abort', onExternalAbort, { once: true })
 
-        const handleParsed = function* (parsed: ParsedSseChunk): Generator<StreamChunk> {
-          if (parsed.reasoning) {
-            yield* openReasoning()
-            reasoningBuf += parsed.reasoning
-            yield { type: 'reasoning-delta', index: reasoningIdx!, text: parsed.reasoning }
+        let shouldContinue = false
+        try {
+          const { accessToken, deviceId } = await auth.getValidAccessToken(refreshed)
+          const payload: Record<string, unknown> = {
+            model: effectiveModel,
+            messages: openAiMessages,
+            stream: true,
           }
-          if (parsed.text) {
-            const split = splitter.push(parsed.text)
-            if (split.reasoning) {
-              yield* openReasoning()
-              reasoningBuf += split.reasoning
-              yield { type: 'reasoning-delta', index: reasoningIdx!, text: split.reasoning }
-            }
-            if (split.text) {
-              yield* openText()
-              textBuf += split.text
-              yield { type: 'text-delta', index: textIdx!, text: split.text }
-            }
-          }
-          for (const tc of parsed.toolCalls) {
-            let state = toolStates.get(tc.index)
-            if (!state) {
-              state = {
-                blockIdx: nextIdx++,
-                id: tc.id || `call_${String(tc.index)}`,
-                name: tc.name || '',
-                args: '',
+          if (options.temperature !== undefined) payload.temperature = options.temperature
+          if (options.maxTokens !== undefined) payload.max_tokens = options.maxTokens
+          if (options.stop && options.stop.length > 0) payload.stop = options.stop
+          if (useEffort) payload.reasoning_effort = useEffort
+          if (tools && tools.length > 0) payload.tools = tools
+
+          resetIdleTimer()
+          let resp: Response
+          try {
+            resp = await fetch(`${auth.apiBaseUrl}/v1/chat/completions`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${accessToken}`,
+                'X-Device-Id': deviceId,
+                Accept: 'text/event-stream',
+                'Accept-Encoding': 'identity',
+                'Cache-Control': 'no-cache',
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify(payload),
+              signal: attemptController.signal,
+            })
+          } catch {
+            if (options.signal?.aborted) {
+              yield {
+                type: 'finish',
+                reason: { kind: 'aborted', failure: { code: 'ABORTED', message: '请求已取消' } },
               }
-              toolStates.set(tc.index, state)
-              yield { type: 'block-start', index: state.blockIdx, blockType: 'tool-call' }
-            } else {
-              if (tc.id) state.id = tc.id
-              if (tc.name) state.name += tc.name
+              return
             }
-            const delta = tc.argumentsDelta ?? ''
-            state.args += delta
+            if (idleTimedOut) {
+              yield {
+                type: 'finish',
+                reason: { kind: 'error', failure: { code: 'TIMEOUT', message: '模型响应超时，正在重试' } },
+              }
+              return
+            }
             yield {
-              type: 'tool-call-delta',
-              index: state.blockIdx,
-              id: state.id as ToolCallId,
-              ...tc.name ? { name: tc.name } : {},
-              argumentsDelta: delta,
+              type: 'finish',
+              reason: { kind: 'error', failure: { code: 'TRANSPORT', message: '网络连接中断，正在重试' } },
+            }
+            return
+          }
+
+          if (resp.status === 401 && !refreshed) {
+            refreshed = true
+            shouldContinue = true
+          } else if (!resp.ok) {
+            const rawErr = await resp.text().catch(() => '')
+            if (resp.status === 400 && useEffort) {
+              const lower = rawErr.toLowerCase()
+              if (lower.includes('reasoning') || lower.includes('effort') || lower.includes('unknown')) {
+                useEffort = undefined
+                shouldContinue = true
+              }
+            }
+            if (!shouldContinue) {
+              const classified = classifyProviderError(resp.status, rawErr)
+              yield {
+                type: 'finish',
+                reason: {
+                  kind: 'error',
+                  failure: {
+                    message: classified.message,
+                    code: classified.code,
+                    status: resp.status,
+                  },
+                },
+              }
+              return
             }
           }
-          if (parsed.usage) latestUsage = parsed.usage
-        }
 
-        if (contentType.includes('application/json') || resp.body === null) {
-          const raw = await resp.text()
-          yield* handleParsed(parseSseData(raw))
-        } else {
-          const reader = resp.body.getReader()
-          const decoder = new TextDecoder()
-          let buffer = ''
+          if (shouldContinue) continue
+
+          const contentType = (resp.headers.get('content-type') ?? '').toLowerCase()
+          const splitter = new ThinkTagSplitter()
+
+          let nextIdx = 0
+          let textIdx: number | null = null
+          let textBuf = ''
+          let reasoningIdx: number | null = null
+          let reasoningBuf = ''
+          const toolStates = new Map<number, { blockIdx: number; id: string; name: string; args: string }>()
+          let latestUsage: { inputTokens: number; outputTokens: number; totalTokens?: number } | undefined
+          let lastFinishReason: string | undefined
           let sawDone = false
+          let streamError: ParsedSseError | undefined
 
-          while (!sawDone) {
-            const { value, done } = await reader.read()
-            if (done) break
-            buffer += decoder.decode(value, { stream: true })
-            let nl = buffer.indexOf('\n')
-            while (nl >= 0) {
-              const line = buffer.slice(0, nl).replace(/\r$/, '').trim()
-              buffer = buffer.slice(nl + 1)
-              if (line.startsWith('data:')) {
-                const parsed = parseSseData(line.slice(5))
-                yield* handleParsed(parsed)
-                if (parsed.done) {
-                  sawDone = true
-                  break
+          const openReasoning = function* (): Generator<StreamChunk> {
+            if (reasoningIdx === null) {
+              reasoningIdx = nextIdx++
+              yield { type: 'block-start', index: reasoningIdx, blockType: 'reasoning' }
+            }
+          }
+          const openText = function* (): Generator<StreamChunk> {
+            if (textIdx === null) {
+              textIdx = nextIdx++
+              yield { type: 'block-start', index: textIdx, blockType: 'text' }
+            }
+          }
+
+          const handleParsed = function* (parsed: ParsedSseChunk): Generator<StreamChunk> {
+            if (parsed.error) {
+              streamError = parsed.error
+              return
+            }
+            if (parsed.finishReason) {
+              lastFinishReason = parsed.finishReason
+            }
+            if (parsed.reasoning) {
+              yield* openReasoning()
+              reasoningBuf += parsed.reasoning
+              yield { type: 'reasoning-delta', index: reasoningIdx!, text: parsed.reasoning }
+            }
+            if (parsed.text) {
+              const split = splitter.push(parsed.text)
+              if (split.reasoning) {
+                yield* openReasoning()
+                reasoningBuf += split.reasoning
+                yield { type: 'reasoning-delta', index: reasoningIdx!, text: split.reasoning }
+              }
+              if (split.text) {
+                yield* openText()
+                textBuf += split.text
+                yield { type: 'text-delta', index: textIdx!, text: split.text }
+              }
+            }
+            for (const tc of parsed.toolCalls) {
+              let state = toolStates.get(tc.index)
+              if (!state) {
+                state = {
+                  blockIdx: nextIdx++,
+                  id: tc.id || `call_${String(tc.index)}`,
+                  name: tc.name || '',
+                  args: '',
+                }
+                toolStates.set(tc.index, state)
+                yield { type: 'block-start', index: state.blockIdx, blockType: 'tool-call' }
+              } else {
+                if (tc.id) state.id = tc.id
+                if (tc.name) state.name += tc.name
+              }
+              const delta = tc.argumentsDelta ?? ''
+              state.args += delta
+              yield {
+                type: 'tool-call-delta',
+                index: state.blockIdx,
+                id: state.id as ToolCallId,
+                ...tc.name ? { name: tc.name } : {},
+                argumentsDelta: delta,
+              }
+            }
+            if (parsed.usage) latestUsage = parsed.usage
+          }
+
+          if (contentType.includes('application/json') || resp.body === null) {
+            sawDone = true
+            let raw = ''
+            try {
+              resetIdleTimer()
+              raw = await resp.text()
+            } catch {
+              if (options.signal?.aborted) {
+                yield {
+                  type: 'finish',
+                  reason: { kind: 'aborted', failure: { code: 'ABORTED', message: '请求已取消' } },
+                }
+                return
+              }
+              if (idleTimedOut) {
+                yield {
+                  type: 'finish',
+                  reason: { kind: 'error', failure: { code: 'TIMEOUT', message: '模型响应超时，正在重试' } },
+                }
+                return
+              }
+              yield {
+                type: 'finish',
+                reason: { kind: 'error', failure: { code: 'TRANSPORT', message: '网络连接中断，正在重试' } },
+              }
+              return
+            }
+            const parsed = parseSseData(raw)
+            if (parsed.error) {
+              const classified = classifyProviderError(undefined, JSON.stringify({ error: parsed.error }), parsed.error)
+              yield {
+                type: 'finish',
+                reason: { kind: 'error', failure: { code: classified.code, message: classified.message } },
+              }
+              return
+            }
+            yield* handleParsed(parsed)
+          } else {
+            const reader = resp.body.getReader()
+            const decoder = new TextDecoder()
+            let buffer = ''
+
+            try {
+              while (!sawDone) {
+                resetIdleTimer()
+                let readRes: ReadableStreamReadResult<Uint8Array>
+                try {
+                  readRes = await reader.read()
+                } catch {
+                  if (options.signal?.aborted) {
+                    yield {
+                      type: 'finish',
+                      reason: { kind: 'aborted', failure: { code: 'ABORTED', message: '请求已取消' } },
+                    }
+                    return
+                  }
+                  if (idleTimedOut) {
+                    yield {
+                      type: 'finish',
+                      reason: { kind: 'error', failure: { code: 'TIMEOUT', message: '模型响应超时，正在重试' } },
+                    }
+                    return
+                  }
+                  yield {
+                    type: 'finish',
+                    reason: { kind: 'error', failure: { code: 'TRANSPORT', message: '网络连接中断，正在重试' } },
+                  }
+                  return
+                }
+                if (readRes.done) break
+                buffer += decoder.decode(readRes.value, { stream: true })
+                let nl = buffer.indexOf('\n')
+                while (nl >= 0) {
+                  const line = buffer.slice(0, nl).replace(/\r$/, '').trim()
+                  buffer = buffer.slice(nl + 1)
+                  if (line.startsWith('data:')) {
+                    const parsed = parseSseData(line.slice(5))
+                    if (parsed.error) {
+                      await reader.cancel().catch(() => undefined)
+                      const classified = classifyProviderError(undefined, JSON.stringify({ error: parsed.error }), parsed.error)
+                      yield {
+                        type: 'finish',
+                        reason: { kind: 'error', failure: { code: classified.code, message: classified.message } },
+                      }
+                      return
+                    }
+                    yield* handleParsed(parsed)
+                    if (parsed.done) {
+                      sawDone = true
+                      break
+                    }
+                  }
+                  nl = buffer.indexOf('\n')
                 }
               }
-              nl = buffer.indexOf('\n')
+              if (!sawDone) {
+                const tail = buffer.trim()
+                if (tail.startsWith('data:')) {
+                  const parsed = parseSseData(tail.slice(5))
+                  if (parsed.error) {
+                    const classified = classifyProviderError(undefined, JSON.stringify({ error: parsed.error }), parsed.error)
+                    yield {
+                      type: 'finish',
+                      reason: { kind: 'error', failure: { code: classified.code, message: classified.message } },
+                    }
+                    return
+                  }
+                  if (parsed.done) sawDone = true
+                  yield* handleParsed(parsed)
+                }
+              }
+            } finally {
+              clearIdleTimer()
+              reader.releaseLock()
             }
           }
-          if (!sawDone) {
-            const tail = buffer.trim()
-            if (tail.startsWith('data:')) {
-              yield* handleParsed(parseSseData(tail.slice(5)))
+
+          if (streamError) {
+            const classified = classifyProviderError(undefined, JSON.stringify({ error: streamError }), streamError)
+            yield {
+              type: 'finish',
+              reason: { kind: 'error', failure: { code: classified.code, message: classified.message } },
+            }
+            return
+          }
+
+          const rem = splitter.flush()
+          if (rem.reasoning) {
+            yield* openReasoning()
+            reasoningBuf += rem.reasoning
+            yield { type: 'reasoning-delta', index: reasoningIdx!, text: rem.reasoning }
+          }
+          if (rem.text) {
+            yield* openText()
+            textBuf += rem.text
+            yield { type: 'text-delta', index: textIdx!, text: rem.text }
+          }
+
+          const emitBlocksAndUsage = function* (): Generator<StreamChunk> {
+            if (reasoningIdx !== null) {
+              yield { type: 'block-end', index: reasoningIdx, block: { type: 'reasoning', text: reasoningBuf } }
+            }
+            if (textIdx !== null) {
+              yield { type: 'block-end', index: textIdx, block: { type: 'text', text: textBuf } }
+            }
+            for (const state of toolStates.values()) {
+              yield {
+                type: 'block-end',
+                index: state.blockIdx,
+                block: {
+                  type: 'tool-call',
+                  id: state.id as ToolCallId,
+                  name: state.name,
+                  arguments: state.args || '{}',
+                },
+              }
+            }
+            if (latestUsage) {
+              yield { type: 'usage', usage: latestUsage }
             }
           }
-        }
 
-        const rem = splitter.flush()
-        if (rem.reasoning) {
-          yield* openReasoning()
-          reasoningBuf += rem.reasoning
-          yield { type: 'reasoning-delta', index: reasoningIdx!, text: rem.reasoning }
-        }
-        if (rem.text) {
-          yield* openText()
-          textBuf += rem.text
-          yield { type: 'text-delta', index: textIdx!, text: rem.text }
-        }
-
-        if (reasoningIdx !== null) {
-          yield { type: 'block-end', index: reasoningIdx, block: { type: 'reasoning', text: reasoningBuf } }
-        }
-        if (textIdx !== null) {
-          yield { type: 'block-end', index: textIdx, block: { type: 'text', text: textBuf } }
-        }
-        for (const state of toolStates.values()) {
-          yield {
-            type: 'block-end',
-            index: state.blockIdx,
-            block: {
-              type: 'tool-call',
-              id: state.id as ToolCallId,
-              name: state.name,
-              arguments: state.args || '{}',
-            },
+          // Branch A: model emitted tool calls
+          if (toolStates.size > 0) {
+            if (lastFinishReason === 'length') {
+              yield* emitBlocksAndUsage()
+              yield { type: 'finish', reason: { kind: 'max-tokens' } }
+              return
+            }
+            for (const state of toolStates.values()) {
+              if (!state.name.trim()) {
+                yield {
+                  type: 'finish',
+                  reason: { kind: 'error', failure: { code: 'INVALID_TOOL_ARGUMENTS', message: '模型工具参数不完整，正在重试' } },
+                }
+                return
+              }
+              const trimmedArgs = state.args.trim()
+              if (trimmedArgs) {
+                let parsedArgs: unknown
+                try {
+                  parsedArgs = JSON.parse(trimmedArgs)
+                } catch {
+                  yield {
+                    type: 'finish',
+                    reason: { kind: 'error', failure: { code: 'INVALID_TOOL_ARGUMENTS', message: '模型工具参数不完整，正在重试' } },
+                  }
+                  return
+                }
+                if (typeof parsedArgs !== 'object' || parsedArgs === null || Array.isArray(parsedArgs)) {
+                  yield {
+                    type: 'finish',
+                    reason: { kind: 'error', failure: { code: 'INVALID_TOOL_ARGUMENTS', message: '模型工具参数不完整，正在重试' } },
+                  }
+                  return
+                }
+              }
+            }
+            yield* emitBlocksAndUsage()
+            yield { type: 'finish', reason: { kind: 'tool-calls' } }
+            return
           }
+
+          // Branch B: no tool calls
+          if (lastFinishReason === 'length') {
+            yield* emitBlocksAndUsage()
+            yield { type: 'finish', reason: { kind: 'max-tokens' } }
+            return
+          }
+          if (textBuf.trim().length === 0) {
+            if (lastFinishReason === 'content_filter') {
+              yield {
+                type: 'finish',
+                reason: { kind: 'error', failure: { code: 'CONTENT_REFUSED', message: '内容触发安全策略限制，请调整表述后重试' } },
+              }
+              return
+            }
+            if (!sawDone && !lastFinishReason) {
+              yield {
+                type: 'finish',
+                reason: { kind: 'error', failure: { code: 'TRANSPORT', message: '模型流式连接意外中断，正在重试' } },
+              }
+              return
+            }
+            yield {
+              type: 'finish',
+              reason: { kind: 'error', failure: { code: 'EMPTY_RESPONSE', message: '模型本次未返回有效回复，正在重试' } },
+            }
+            return
+          }
+
+          yield* emitBlocksAndUsage()
+          yield { type: 'finish', reason: { kind: 'stop' } }
+          return
+        } finally {
+          clearIdleTimer()
+          options.signal?.removeEventListener('abort', onExternalAbort)
         }
-        if (latestUsage) {
-          yield { type: 'usage', usage: latestUsage }
-        }
-        yield {
-          type: 'finish',
-          reason: toolStates.size > 0 ? { kind: 'tool-calls' } : { kind: 'stop' },
-        }
-        return
       }
     } finally {
       auth.notifyBalanceChanged()

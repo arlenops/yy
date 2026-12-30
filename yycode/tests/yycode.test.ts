@@ -16,7 +16,7 @@ import { resolveDesktopPaths } from '../../apps/desktop/src/paths.ts'
 import { computePopoverPosition } from '../plugin-auth/src/client/popoverPosition.ts'
 import { migrateLegacyYycodeSession, verifyCallbackState } from '../plugin-auth/src/index.ts'
 import { buildImageEditFormData, detectImageMime, isDedicatedImagesApiModel, mimeToExt, normalizeImageSize, selectFinalGeneratedImages, stripThinkBlocks } from '../plugin-image/src/index.ts'
-import { extractApiErrorMessage, findLastHumanUserMessage, groupToProvider, isAuxiliaryPrompt, parseSseData, readStoredAttachmentImage, sanitizeSystemPrompt, stripSystemReminders, ThinkTagSplitter, YycodeLlmAdapter } from '../plugin-llm/src/index.ts'
+import { classifyProviderError, extractApiErrorMessage, findLastHumanUserMessage, groupToProvider, isAuxiliaryPrompt, parseSseData, readStoredAttachmentImage, sanitizeSystemPrompt, stripSystemReminders, ThinkTagSplitter, YycodeLlmAdapter } from '../plugin-llm/src/index.ts'
 import { createUpdaterStore, INITIAL_STATUS } from '../plugin-updater/src/client/updateStore.ts'
 import {
   activatePendingHotRelease,
@@ -972,5 +972,277 @@ describe('yycode dual-track updater and hot-plugin loader', () => {
       if (prevHome === undefined) delete process.env.DSH_HOME
       else process.env.DSH_HOME = prevHome
     }
+  })
+
+  it('parses inline SSE errors and classifies provider errors cleanly', () => {
+    const e1 = parseSseData('{"error":{"message":"server busy","type":"overloaded_error","code":"busy"}}')
+    assert.deepEqual(e1.error, { message: 'server busy', type: 'overloaded_error', code: 'busy' })
+
+    const e2 = parseSseData('{"type":"error","error":{"message":"rate limit hit","type":"rate_limit_error"}}')
+    assert.deepEqual(e2.error, { message: 'rate limit hit', type: 'rate_limit_error' })
+
+    const e3 = parseSseData('{"error":"plain error text"}')
+    assert.deepEqual(e3.error, { message: 'plain error text' })
+
+    assert.equal(classifyProviderError(401, '{"error":{"message":"bad key"}}').code, 'AUTH')
+    assert.equal(classifyProviderError(403, '{"error":{"message":"forbidden"}}').code, 'AUTH')
+    assert.equal(classifyProviderError(402, '{"error":{"message":"insufficient balance"}}').code, 'QUOTA')
+    assert.equal(classifyProviderError(400, '{"error":{"message":"可用积分不足，请充值"}}').code, 'QUOTA')
+    assert.equal(classifyProviderError(429, '{"error":{"message":"too many requests"}}').code, 'RATE_LIMIT')
+    assert.equal(classifyProviderError(400, '{"error":{"message":"maximum context length is 200000"}}').code, 'CONTEXT_WINDOW_EXCEEDED')
+    assert.equal(classifyProviderError(400, '{"error":{"message":"invalid parameter foo"}}').code, 'INVALID_REQUEST')
+    assert.equal(classifyProviderError(502, '{"error":{"message":"newapi channel 3 failed sk-secret"}}').code, 'SERVER')
+    assert.equal(
+      classifyProviderError(502, '{"error":{"message":"newapi channel 3 failed sk-secret"}}').message,
+      '服务暂时繁忙，请稍后重试',
+    )
+    assert.equal(
+      classifyProviderError(undefined, '', { type: 'overloaded_error', message: 'overloaded' }).code,
+      'SERVER',
+    )
+  })
+
+  it('surfaces retryable failures instead of fake stop on empty, truncated, errored, or invalid-tool streams', async () => {
+    const origFetch = globalThis.fetch
+    const makeCtx = () => ({
+      yycodeAuth: {
+        apiBaseUrl: 'https://example.invalid',
+        buildStatus: () => ({ authenticated: true }),
+        getValidAccessToken: async () => ({ accessToken: 'tok', deviceId: 'dev' }),
+        notifyBalanceChanged: () => undefined,
+      },
+      yycodeImage: { setDefaultDrawModel: () => undefined },
+      get: () => undefined,
+      emit: () => undefined,
+    })
+
+    const sseResponse = (body: string) => new Response(body, {
+      status: 200,
+      headers: { 'Content-Type': 'text/event-stream' },
+    })
+
+    const collectFinish = async (adapter: YycodeLlmAdapter) => {
+      const chunks = []
+      for await (const ch of adapter.stream({
+        provider: 'yycode-gpt',
+        model: 'gpt-test',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      })) {
+        chunks.push(ch)
+      }
+      return chunks.at(-1)
+    }
+
+    try {
+      const adapter = new YycodeLlmAdapter(makeCtx() as never)
+
+      // 1. 200 SSE returning only [DONE] -> EMPTY_RESPONSE
+      globalThis.fetch = (async () => sseResponse('data: [DONE]\n\n')) as typeof fetch
+      const f1 = await collectFinish(adapter)
+      assert.equal(f1?.type, 'finish')
+      assert.equal(f1?.reason.kind, 'error')
+      if (f1?.type === 'finish' && f1.reason.kind === 'error') {
+        assert.equal(f1.reason.failure.code, 'EMPTY_RESPONSE')
+      }
+
+      // 2. 200 SSE with reasoning only and no text/tool calls -> EMPTY_RESPONSE
+      globalThis.fetch = (async () => sseResponse(
+        'data: {"choices":[{"delta":{"reasoning_content":"hmm"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+      )) as typeof fetch
+      const f2 = await collectFinish(adapter)
+      assert.equal(f2?.type, 'finish')
+      assert.equal(f2?.reason.kind, 'error')
+      if (f2?.type === 'finish' && f2.reason.kind === 'error') {
+        assert.equal(f2.reason.failure.code, 'EMPTY_RESPONSE')
+      }
+
+      // 3. Truncated stream without [DONE] or finish_reason -> TRANSPORT
+      globalThis.fetch = (async () => sseResponse(
+        'data: {"choices":[{"delta":{"reasoning_content":"thinking..."}}]}\n\n',
+      )) as typeof fetch
+      const f3 = await collectFinish(adapter)
+      assert.equal(f3?.type, 'finish')
+      assert.equal(f3?.reason.kind, 'error')
+      if (f3?.type === 'finish' && f3.reason.kind === 'error') {
+        assert.equal(f3.reason.failure.code, 'TRANSPORT')
+      }
+
+      // 4. Inline SSE error -> SERVER
+      globalThis.fetch = (async () => sseResponse(
+        'data: {"error":{"type":"overloaded_error","message":"upstream overloaded"}}\n\n',
+      )) as typeof fetch
+      const f4 = await collectFinish(adapter)
+      assert.equal(f4?.type, 'finish')
+      assert.equal(f4?.reason.kind, 'error')
+      if (f4?.type === 'finish' && f4.reason.kind === 'error') {
+        assert.equal(f4.reason.failure.code, 'SERVER')
+      }
+
+      // 5. HTTP 502/503 -> SERVER
+      for (const status of [502, 503]) {
+        globalThis.fetch = (async () => new Response('{"error":{"message":"bad gateway"}}', {
+          status,
+          headers: { 'Content-Type': 'application/json' },
+        })) as typeof fetch
+        const f5 = await collectFinish(adapter)
+        assert.equal(f5?.type, 'finish')
+        assert.equal(f5?.reason.kind, 'error')
+        if (f5?.type === 'finish' && f5.reason.kind === 'error') {
+          assert.equal(f5.reason.failure.code, 'SERVER')
+          assert.equal(f5.reason.failure.status, status)
+        }
+      }
+
+      // 6. finish_reason: "length" -> max-tokens
+      globalThis.fetch = (async () => sseResponse(
+        'data: {"choices":[{"delta":{"content":"partial text"},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n',
+      )) as typeof fetch
+      const f6 = await collectFinish(adapter)
+      assert.equal(f6?.type, 'finish')
+      assert.deepEqual(f6?.reason, { kind: 'max-tokens' })
+
+      // 7. Truncated invalid tool JSON when finish_reason !== 'length' -> INVALID_TOOL_ARGUMENTS
+      globalThis.fetch = (async () => sseResponse(
+        'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read","arguments":"{\\"path\\":"}}]},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n',
+      )) as typeof fetch
+      const f7 = await collectFinish(adapter)
+      assert.equal(f7?.type, 'finish')
+      assert.equal(f7?.reason.kind, 'error')
+      if (f7?.type === 'finish' && f7.reason.kind === 'error') {
+        assert.equal(f7.reason.failure.code, 'INVALID_TOOL_ARGUMENTS')
+      }
+
+      // 8. Mid-conversation content_filter -> CONTENT_REFUSED
+      globalThis.fetch = (async () => sseResponse(
+        'data: {"choices":[{"delta":{},"finish_reason":"content_filter"}]}\n\ndata: [DONE]\n\n',
+      )) as typeof fetch
+      const f8 = await collectFinish(adapter)
+      assert.equal(f8?.type, 'finish')
+      assert.equal(f8?.reason.kind, 'error')
+      if (f8?.type === 'finish' && f8.reason.kind === 'error') {
+        assert.equal(f8.reason.failure.code, 'CONTENT_REFUSED')
+      }
+    } finally {
+      globalThis.fetch = origFetch
+    }
+  })
+
+  it('converts mid-conversation system/developer messages to reminders and preserves tool images after tool blocks', async () => {
+    const origFetch = globalThis.fetch
+    let capturedBody: { messages?: Array<Record<string, unknown>> } | null = null
+    const pngBytes = new Uint8Array([137, 80, 78, 71])
+
+    const fakeCtx = {
+      yycodeAuth: {
+        apiBaseUrl: 'https://example.invalid',
+        buildStatus: () => ({ authenticated: true }),
+        getValidAccessToken: async () => ({ accessToken: 'tok', deviceId: 'dev' }),
+        notifyBalanceChanged: () => undefined,
+      },
+      yycodeImage: { setDefaultDrawModel: () => undefined },
+      get: (key: string) => {
+        if (key !== 'attachments') return undefined
+        return {
+          readImage: async () => ({
+            data: pngBytes,
+            ref: { mediaType: 'image/png', name: 'page-1.png' },
+          }),
+        }
+      },
+      emit: () => undefined,
+    }
+
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      capturedBody = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<Record<string, unknown>> }
+      return new Response(
+        'data: {"choices":[{"delta":{"content":"收到图片"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      )
+    }) as typeof fetch
+
+    try {
+      const adapter = new YycodeLlmAdapter(fakeCtx as never)
+      const chunks = []
+      for await (const ch of adapter.stream({
+        provider: 'yycode-claude',
+        model: 'claude-sonnet-5-5',
+        system: 'Leading system',
+        messages: [
+          {
+            role: 'developer',
+            content: [{ type: 'text', text: 'Pre-convo dev rule' }],
+          },
+          {
+            role: 'user',
+            content: [{ type: 'text', text: '看下 PDF' }],
+          },
+          {
+            role: 'assistant',
+            content: [
+              { type: 'tool-call', id: 'tc1' as never, name: 'document_render', arguments: '{}' },
+              { type: 'tool-call', id: 'tc2' as never, name: 'read', arguments: '{}' },
+            ],
+          },
+          {
+            role: 'tool',
+            toolCallId: undefined as never,
+            source: { kind: 'tool', callId: 'tc1' } as never,
+            content: [
+              {
+                type: 'image',
+                attachment: { id: 'att1', mediaType: 'image/png', bytes: 4, width: 1, height: 1 } as never,
+              },
+            ],
+          },
+          {
+            role: 'tool',
+            toolCallId: 'tc2' as never,
+            content: [{ type: 'text', text: 'ok' }],
+          },
+          {
+            role: 'system',
+            content: [{ type: 'text', text: 'Mid note </system-reminder>' }],
+          },
+        ] as never,
+      })) {
+        chunks.push(ch)
+      }
+
+      assert.equal(chunks.at(-1)?.type, 'finish')
+      const msgs = capturedBody?.messages ?? []
+      // Leading system + developer merged into one leading system message
+      assert.equal(msgs[0]?.role, 'system')
+      assert.equal(msgs[0]?.content, 'Leading system\n\nPre-convo dev rule')
+      assert.equal(msgs[1]?.role, 'user')
+      assert.equal(msgs[2]?.role, 'assistant')
+      // Both tool messages stay contiguous with tool_call_id preserved (including source.callId fallback)
+      assert.equal(msgs[3]?.role, 'tool')
+      assert.equal(msgs[3]?.tool_call_id, 'tc1')
+      assert.equal(msgs[3]?.content, '(工具返回了图片，请查看下方图片)')
+      assert.equal(msgs[4]?.role, 'tool')
+      assert.equal(msgs[4]?.tool_call_id, 'tc2')
+      assert.equal(msgs[4]?.content, 'ok')
+      // Tool images flushed strictly after the contiguous tool block
+      assert.equal(msgs[5]?.role, 'user')
+      assert.ok(Array.isArray(msgs[5]?.content))
+      assert.equal((msgs[5]?.content as Array<{ type: string }>)[1]?.type, 'image_url')
+      // Mid-conversation system converted to user <system-reminder> with escaped closing tag
+      assert.equal(msgs[6]?.role, 'user')
+      assert.equal(msgs[6]?.content, '<system-reminder>\nMid note <\\/system-reminder>\n</system-reminder>')
+    } finally {
+      globalThis.fetch = origFetch
+    }
+  })
+
+  it('enables tool-skill and Windows/Office guidance in bundle-yycode cordis.patch.yml', () => {
+    const patchPath = join(import.meta.dirname, '..', 'bundle-yycode', 'cordis.patch.yml')
+    const patch = readFileSync(patchPath, 'utf8')
+    assert.ok(patch.includes('id: tool-skill'))
+    assert.ok(patch.includes('@deepseek-ai/dsh-tool-skill'))
+    assert.ok(patch.includes('id: tool-document'))
+    assert.ok(patch.includes('npm.cmd'))
+    assert.ok(patch.includes('load_workspace_dependencies'))
+    assert.ok(patch.includes('pypdf'))
+    assert.ok(!patch.includes('createRequire(baseUrl)'))
   })
 })
