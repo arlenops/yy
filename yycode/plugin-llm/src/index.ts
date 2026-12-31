@@ -10,6 +10,7 @@ import {
   type ReasoningEffortId,
   type RequestMessage,
   type StreamChunk,
+  type TokenUsage,
   type ToolCallId,
 } from '@deepseek-ai/dsh-llm'
 import type {} from '@yycode/plugin-auth'
@@ -328,8 +329,142 @@ export interface ParsedSseChunk {
   done: boolean
   toolCalls: Array<{ index: number; id?: string; name?: string; argumentsDelta?: string }>
   finishReason?: string
-  usage?: { inputTokens: number; outputTokens: number; totalTokens?: number }
+  usage?: TokenUsage
   error?: ParsedSseError
+}
+
+function asNonNegInt(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined
+  return Math.trunc(value)
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+export function parseUsageObject(usage: unknown): TokenUsage | undefined {
+  if (!isPlainRecord(usage)) return undefined
+  const promptTokensField = asNonNegInt(usage.prompt_tokens)
+  const promptRaw = promptTokensField ?? asNonNegInt(usage.input_tokens)
+  const completionRaw = asNonNegInt(usage.completion_tokens) ?? asNonNegInt(usage.output_tokens)
+  if (promptRaw === undefined || completionRaw === undefined) return undefined
+
+  const rawTotal = asNonNegInt(usage.total_tokens)
+  const promptDetails = isPlainRecord(usage.prompt_tokens_details) ? usage.prompt_tokens_details : undefined
+  const completionDetails = isPlainRecord(usage.completion_tokens_details) ? usage.completion_tokens_details : undefined
+
+  const cacheRead =
+    asNonNegInt(promptDetails?.cached_tokens)
+    ?? asNonNegInt(usage.prompt_cache_hit_tokens)
+    ?? asNonNegInt(usage.cache_read_input_tokens)
+    ?? asNonNegInt(usage.cached_tokens)
+    ?? asNonNegInt(usage.cached_content_token_count)
+    ?? 0
+  const cacheWrite =
+    asNonNegInt(usage.cache_creation_input_tokens)
+    ?? asNonNegInt(promptDetails?.cache_creation_tokens)
+    ?? asNonNegInt(promptDetails?.cache_write_tokens)
+    ?? asNonNegInt(usage.prompt_cache_creation_tokens)
+    ?? 0
+  const reasoningRaw =
+    asNonNegInt(completionDetails?.reasoning_tokens)
+    ?? asNonNegInt(usage.reasoning_tokens)
+  const validReasoning = reasoningRaw !== undefined && reasoningRaw <= completionRaw ? reasoningRaw : undefined
+
+  const hasPromptTokensField = promptTokensField !== undefined
+  const isDisjointPrompt =
+    !hasPromptTokensField
+    || (cacheRead + cacheWrite > promptRaw)
+    || (rawTotal !== undefined && (cacheRead > 0 || cacheWrite > 0) && rawTotal === promptRaw + cacheRead + cacheWrite + completionRaw)
+
+  let inputTokens: number
+  let cacheReadTokens: number
+  let cacheWriteTokens: number
+  let totalTokens: number
+
+  if (isDisjointPrompt) {
+    inputTokens = promptRaw
+    cacheReadTokens = cacheRead
+    cacheWriteTokens = cacheWrite
+    totalTokens = inputTokens + cacheReadTokens + cacheWriteTokens + completionRaw
+  } else {
+    cacheReadTokens = Math.min(cacheRead, promptRaw)
+    cacheWriteTokens = Math.min(cacheWrite, Math.max(0, promptRaw - cacheReadTokens))
+    inputTokens = promptRaw - cacheReadTokens - cacheWriteTokens
+    if (cacheReadTokens > 0 || cacheWriteTokens > 0) {
+      totalTokens = promptRaw + completionRaw
+    } else if (rawTotal !== undefined && rawTotal >= promptRaw + completionRaw) {
+      totalTokens = rawTotal
+    } else {
+      totalTokens = promptRaw + completionRaw
+    }
+  }
+
+  return {
+    inputTokens,
+    outputTokens: completionRaw,
+    totalTokens,
+    ...cacheReadTokens > 0 ? { cacheReadTokens } : {},
+    ...cacheWriteTokens > 0 ? { cacheWriteTokens } : {},
+    ...validReasoning !== undefined ? { reasoningTokens: validReasoning } : {},
+  }
+}
+
+export function applyClaudeCacheControl(
+  messages: readonly Record<string, unknown>[],
+): Array<Record<string, unknown>> {
+  const out = messages.slice()
+
+  // Breakpoint 1: cache long leading system prompt
+  if (out.length > 0) {
+    const first = out[0]!
+    if (first.role === 'system' && typeof first.content === 'string' && first.content.length >= 1024) {
+      out[0] = {
+        ...first,
+        content: [
+          {
+            type: 'text',
+            text: first.content,
+            cache_control: { type: 'ephemeral' },
+          },
+        ],
+      }
+    }
+  }
+
+  // Breakpoint 2: cache latest user message (index > 0)
+  for (let i = out.length - 1; i > 0; i--) {
+    const msg = out[i]!
+    if (msg.role !== 'user') continue
+    if (typeof msg.content === 'string' && msg.content.length > 0) {
+      out[i] = {
+        ...msg,
+        content: [
+          {
+            type: 'text',
+            text: msg.content,
+            cache_control: { type: 'ephemeral' },
+          },
+        ],
+      }
+      break
+    }
+    if (Array.isArray(msg.content) && msg.content.length > 0) {
+      const parts = msg.content.slice() as Array<Record<string, unknown>>
+      const lastIdx = parts.length - 1
+      const lastPart = parts[lastIdx]
+      if (isPlainRecord(lastPart)) {
+        parts[lastIdx] = {
+          ...lastPart,
+          cache_control: { type: 'ephemeral' },
+        }
+        out[i] = { ...msg, content: parts }
+        break
+      }
+    }
+  }
+
+  return out
 }
 
 export function parseSseData(raw: string): ParsedSseChunk {
@@ -394,17 +529,9 @@ export function parseSseData(raw: string): ParsedSseChunk {
       }
     }
   }
-  const usage = obj.usage as Record<string, unknown> | undefined
-  if (usage && typeof usage === 'object') {
-    const prompt = typeof usage.prompt_tokens === 'number' ? usage.prompt_tokens : undefined
-    const completion = typeof usage.completion_tokens === 'number' ? usage.completion_tokens : undefined
-    if (prompt !== undefined && completion !== undefined) {
-      out.usage = {
-        inputTokens: prompt,
-        outputTokens: completion,
-        ...typeof usage.total_tokens === 'number' ? { totalTokens: usage.total_tokens } : {},
-      }
-    }
+  const parsedUsage = parseUsageObject(obj.usage)
+  if (parsedUsage) {
+    out.usage = parsedUsage
   }
   return out
 }
@@ -812,6 +939,12 @@ export class YycodeLlmAdapter extends LlmAdapter {
       typeof options.reasoningEffort === 'string' && options.reasoningEffort.trim()
         ? options.reasoningEffort.trim()
         : undefined
+    let useStreamOptions = true
+    let usePromptCacheKey =
+      options.provider === 'yycode-gpt'
+      && typeof options.sessionId === 'string'
+      && options.sessionId.trim().length > 0
+    let useClaudeCacheControl = options.provider === 'yycode-claude'
     let refreshed = false
 
     const tools = options.tools?.map((t) => ({
@@ -824,7 +957,7 @@ export class YycodeLlmAdapter extends LlmAdapter {
     }))
 
     try {
-      for (let retry = 0; retry < 3; retry++) {
+      for (let retry = 0; retry < 5; retry++) {
         if (options.signal?.aborted) {
           yield {
             type: 'finish',
@@ -864,9 +997,11 @@ export class YycodeLlmAdapter extends LlmAdapter {
           const { accessToken, deviceId } = await auth.getValidAccessToken(refreshed)
           const payload: Record<string, unknown> = {
             model: effectiveModel,
-            messages: openAiMessages,
+            messages: useClaudeCacheControl ? applyClaudeCacheControl(openAiMessages) : openAiMessages,
             stream: true,
           }
+          if (useStreamOptions) payload.stream_options = { include_usage: true }
+          if (usePromptCacheKey) payload.prompt_cache_key = `yycode:${String(options.sessionId).trim()}`
           if (options.temperature !== undefined) payload.temperature = options.temperature
           if (options.maxTokens !== undefined) payload.max_tokens = options.maxTokens
           if (options.stop && options.stop.length > 0) payload.stop = options.stop
@@ -916,10 +1051,41 @@ export class YycodeLlmAdapter extends LlmAdapter {
             shouldContinue = true
           } else if (!resp.ok) {
             const rawErr = await resp.text().catch(() => '')
-            if (resp.status === 400 && useEffort) {
+            if (resp.status === 400) {
               const lower = rawErr.toLowerCase()
-              if (lower.includes('reasoning') || lower.includes('effort') || lower.includes('unknown')) {
+              const isUnsupportedParam400 =
+                lower.includes('unknown')
+                || lower.includes('unrecognized')
+                || lower.includes('extra_forbidden')
+                || lower.includes('not supported')
+                || lower.includes('unsupported')
+                || lower.includes('invalid')
+                || lower.includes('cannot unmarshal')
+                || lower.includes('must be a string')
+              // Prefer explicit parameter name matches before generic fallback.
+              if (useEffort && (lower.includes('reasoning') || lower.includes('effort'))) {
                 useEffort = undefined
+                shouldContinue = true
+              } else if (usePromptCacheKey && lower.includes('prompt_cache_key')) {
+                usePromptCacheKey = false
+                shouldContinue = true
+              } else if (useStreamOptions && (lower.includes('stream_options') || lower.includes('include_usage'))) {
+                useStreamOptions = false
+                shouldContinue = true
+              } else if (useClaudeCacheControl && lower.includes('cache_control')) {
+                useClaudeCacheControl = false
+                shouldContinue = true
+              } else if (useEffort && (lower.includes('unknown') || lower.includes('unrecognized'))) {
+                useEffort = undefined
+                shouldContinue = true
+              } else if (usePromptCacheKey && isUnsupportedParam400) {
+                usePromptCacheKey = false
+                shouldContinue = true
+              } else if (useStreamOptions && isUnsupportedParam400) {
+                useStreamOptions = false
+                shouldContinue = true
+              } else if (useClaudeCacheControl && isUnsupportedParam400) {
+                useClaudeCacheControl = false
                 shouldContinue = true
               }
             }
@@ -951,7 +1117,7 @@ export class YycodeLlmAdapter extends LlmAdapter {
           let reasoningIdx: number | null = null
           let reasoningBuf = ''
           const toolStates = new Map<number, { blockIdx: number; id: string; name: string; args: string }>()
-          let latestUsage: { inputTokens: number; outputTokens: number; totalTokens?: number } | undefined
+          let latestUsage: TokenUsage | undefined
           let lastFinishReason: string | undefined
           let sawDone = false
           let streamError: ParsedSseError | undefined

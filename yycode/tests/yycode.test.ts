@@ -16,7 +16,7 @@ import { resolveDesktopPaths } from '../../apps/desktop/src/paths.ts'
 import { computePopoverPosition } from '../plugin-auth/src/client/popoverPosition.ts'
 import { migrateLegacyYycodeSession, verifyCallbackState } from '../plugin-auth/src/index.ts'
 import { buildImageEditFormData, detectImageMime, isDedicatedImagesApiModel, mimeToExt, normalizeImageSize, selectFinalGeneratedImages, stripThinkBlocks } from '../plugin-image/src/index.ts'
-import { classifyProviderError, extractApiErrorMessage, findLastHumanUserMessage, groupToProvider, isAuxiliaryPrompt, parseSseData, readStoredAttachmentImage, sanitizeSystemPrompt, stripSystemReminders, ThinkTagSplitter, YycodeLlmAdapter } from '../plugin-llm/src/index.ts'
+import { applyClaudeCacheControl, classifyProviderError, extractApiErrorMessage, findLastHumanUserMessage, groupToProvider, isAuxiliaryPrompt, parseSseData, parseUsageObject, readStoredAttachmentImage, sanitizeSystemPrompt, stripSystemReminders, ThinkTagSplitter, YycodeLlmAdapter } from '../plugin-llm/src/index.ts'
 import { createUpdaterStore, INITIAL_STATUS } from '../plugin-updater/src/client/updateStore.ts'
 import {
   activatePendingHotRelease,
@@ -1226,9 +1226,15 @@ describe('yycode dual-track updater and hot-plugin loader', () => {
       assert.equal(msgs[5]?.role, 'user')
       assert.ok(Array.isArray(msgs[5]?.content))
       assert.equal((msgs[5]?.content as Array<{ type: string }>)[1]?.type, 'image_url')
-      // Mid-conversation system converted to user <system-reminder> with escaped closing tag
+      // Mid-conversation system converted to user <system-reminder> with escaped closing tag (and Claude cache_control breakpoint)
       assert.equal(msgs[6]?.role, 'user')
-      assert.equal(msgs[6]?.content, '<system-reminder>\nMid note <\\/system-reminder>\n</system-reminder>')
+      assert.deepEqual(msgs[6]?.content, [
+        {
+          type: 'text',
+          text: '<system-reminder>\nMid note <\\/system-reminder>\n</system-reminder>',
+          cache_control: { type: 'ephemeral' },
+        },
+      ])
     } finally {
       globalThis.fetch = origFetch
     }
@@ -1244,5 +1250,273 @@ describe('yycode dual-track updater and hot-plugin loader', () => {
     assert.ok(patch.includes('load_workspace_dependencies'))
     assert.ok(patch.includes('pypdf'))
     assert.ok(!patch.includes('createRequire(baseUrl)'))
+  })
+
+  it('parses prompt cache and reasoning tokens across OpenAI, Gemini, DeepSeek, and Claude usage formats', () => {
+    // 1. OpenAI / Gemini / NewAPI standard (inclusive prompt_tokens)
+    const u1 = parseSseData(JSON.stringify({
+      usage: {
+        prompt_tokens: 50000,
+        completion_tokens: 1200,
+        total_tokens: 51200,
+        prompt_tokens_details: { cached_tokens: 42000 },
+        completion_tokens_details: { reasoning_tokens: 400 },
+      },
+    })).usage
+    assert.deepEqual(u1, {
+      inputTokens: 8000,
+      outputTokens: 1200,
+      totalTokens: 51200,
+      cacheReadTokens: 42000,
+      reasoningTokens: 400,
+    })
+
+    // 2. DeepSeek prompt_cache_hit_tokens (inclusive prompt_tokens, no total_tokens)
+    const u2 = parseUsageObject({
+      prompt_tokens: 10000,
+      completion_tokens: 500,
+      prompt_cache_hit_tokens: 8000,
+    })
+    assert.deepEqual(u2, {
+      inputTokens: 2000,
+      outputTokens: 500,
+      totalTokens: 10500,
+      cacheReadTokens: 8000,
+    })
+
+    // 3. Claude via NewAPI - inclusive prompt_tokens with read + creation
+    const u3 = parseUsageObject({
+      prompt_tokens: 12000,
+      completion_tokens: 300,
+      total_tokens: 12300,
+      cache_read_input_tokens: 7000,
+      cache_creation_input_tokens: 3000,
+    })
+    assert.deepEqual(u3, {
+      inputTokens: 2000,
+      outputTokens: 300,
+      totalTokens: 12300,
+      cacheReadTokens: 7000,
+      cacheWriteTokens: 3000,
+    })
+    assert.equal(u3!.inputTokens + (u3!.cacheReadTokens ?? 0) + (u3!.cacheWriteTokens ?? 0) + u3!.outputTokens, u3!.totalTokens)
+
+    // 4. Claude native / disjoint input_tokens
+    const u4 = parseUsageObject({
+      input_tokens: 1500,
+      output_tokens: 250,
+      cache_read_input_tokens: 9000,
+      cache_creation_input_tokens: 500,
+    })
+    assert.deepEqual(u4, {
+      inputTokens: 1500,
+      outputTokens: 250,
+      totalTokens: 11250,
+      cacheReadTokens: 9000,
+      cacheWriteTokens: 500,
+    })
+
+    // 5. Claude relay using prompt_tokens in disjoint mode (total_tokens === prompt + read + write + completion)
+    const u5 = parseUsageObject({
+      prompt_tokens: 1000,
+      completion_tokens: 200,
+      total_tokens: 10200,
+      cache_read_input_tokens: 8000,
+      cache_creation_input_tokens: 1000,
+    })
+    assert.deepEqual(u5, {
+      inputTokens: 1000,
+      outputTokens: 200,
+      totalTokens: 10200,
+      cacheReadTokens: 8000,
+      cacheWriteTokens: 1000,
+    })
+
+    // 6. Gemini raw cached_content_token_count
+    const u6 = parseUsageObject({
+      prompt_tokens: 20000,
+      completion_tokens: 1000,
+      total_tokens: 21000,
+      cached_content_token_count: 15000,
+    })
+    assert.deepEqual(u6, {
+      inputTokens: 5000,
+      outputTokens: 1000,
+      totalTokens: 21000,
+      cacheReadTokens: 15000,
+    })
+
+    // 7. Drops invalid reasoning_tokens exceeding completion_tokens so token-meter accepts sample
+    const u7 = parseUsageObject({
+      prompt_tokens: 100,
+      completion_tokens: 50,
+      total_tokens: 150,
+      completion_tokens_details: { reasoning_tokens: 80 },
+    })
+    assert.deepEqual(u7, {
+      inputTokens: 100,
+      outputTokens: 50,
+      totalTokens: 150,
+    })
+  })
+
+  it('applies Claude ephemeral cache_control breakpoints without mutating original messages', () => {
+    const longSys = 'S'.repeat(1024)
+    const origStrMsgs = [
+      { role: 'system', content: longSys },
+      { role: 'user', content: 'first' },
+      { role: 'assistant', content: 'reply' },
+      { role: 'user', content: 'latest' },
+    ]
+    const transformedStr = applyClaudeCacheControl(origStrMsgs)
+    assert.equal(typeof origStrMsgs[0]?.content, 'string')
+    assert.equal(typeof origStrMsgs[3]?.content, 'string')
+    assert.deepEqual(transformedStr[0]?.content, [
+      { type: 'text', text: longSys, cache_control: { type: 'ephemeral' } },
+    ])
+    assert.equal(transformedStr[1]?.content, 'first')
+    assert.deepEqual(transformedStr[3]?.content, [
+      { type: 'text', text: 'latest', cache_control: { type: 'ephemeral' } },
+    ])
+
+    const origArrMsgs = [
+      { role: 'system', content: 'short' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'caption' },
+          { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+        ],
+      },
+    ]
+    const transformedArr = applyClaudeCacheControl(origArrMsgs)
+    assert.equal(transformedArr[0]?.content, 'short')
+    assert.equal('cache_control' in (origArrMsgs[1]!.content as Array<Record<string, unknown>>)[1]!, false)
+    assert.deepEqual((transformedArr[1]?.content as Array<Record<string, unknown>>)[1], {
+      type: 'image_url',
+      image_url: { url: 'data:image/png;base64,AAAA' },
+      cache_control: { type: 'ephemeral' },
+    })
+  })
+
+  it('sends cache-friendly request params per provider and auto-downgrades on HTTP 400', async () => {
+    const origFetch = globalThis.fetch
+    const makeCtx = () => ({
+      yycodeAuth: {
+        apiBaseUrl: 'https://example.invalid',
+        buildStatus: () => ({ authenticated: true }),
+        getValidAccessToken: async () => ({ accessToken: 'tok', deviceId: 'dev' }),
+        notifyBalanceChanged: () => undefined,
+      },
+      yycodeImage: { setDefaultDrawModel: () => undefined },
+      get: () => undefined,
+      emit: () => undefined,
+    })
+
+    try {
+      const adapter = new YycodeLlmAdapter(makeCtx() as never)
+
+      // 1. GPT sends stream_options + prompt_cache_key and auto-downgrades each on HTTP 400
+      const gptPayloads: Array<Record<string, unknown>> = []
+      globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        gptPayloads.push(body)
+        if (gptPayloads.length === 1) {
+          return new Response('{"error":{"message":"unknown parameter: prompt_cache_key"}}', { status: 400 })
+        }
+        if (gptPayloads.length === 2) {
+          return new Response('{"error":{"message":"stream_options is not supported"}}', { status: 400 })
+        }
+        return new Response(
+          'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+        )
+      }) as typeof fetch
+
+      const gptChunks = []
+      for await (const ch of adapter.stream({
+        provider: 'yycode-gpt',
+        model: 'gpt-6.3-astra',
+        sessionId: 'sess-123' as never,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      })) {
+        gptChunks.push(ch)
+      }
+      assert.equal(gptChunks.at(-1)?.type, 'finish')
+      assert.equal(gptPayloads.length, 3)
+      assert.deepEqual(gptPayloads[0]?.stream_options, { include_usage: true })
+      assert.equal(gptPayloads[0]?.prompt_cache_key, 'yycode:sess-123')
+      assert.equal('prompt_cache_key' in gptPayloads[1]!, false)
+      assert.deepEqual(gptPayloads[1]?.stream_options, { include_usage: true })
+      assert.equal('stream_options' in gptPayloads[2]!, false)
+
+      // 2. Claude injects cache_control and falls back to plain strings on HTTP 400
+      const claudePayloads: Array<Record<string, unknown>> = []
+      globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        claudePayloads.push(body)
+        if (claudePayloads.length === 1) {
+          return new Response('{"error":{"message":"cache_control is unsupported"}}', { status: 400 })
+        }
+        return new Response(
+          'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+        )
+      }) as typeof fetch
+
+      const claudeChunks = []
+      for await (const ch of adapter.stream({
+        provider: 'yycode-claude',
+        model: 'claude-sonnet-5-5',
+        system: 'S'.repeat(1200),
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+      })) {
+        claudeChunks.push(ch)
+      }
+      assert.equal(claudeChunks.at(-1)?.type, 'finish')
+      assert.equal(claudePayloads.length, 2)
+      assert.equal('prompt_cache_key' in claudePayloads[0]!, false)
+      const firstSys = (claudePayloads[0]?.messages as Array<{ content: unknown }>)[0]?.content
+      assert.ok(Array.isArray(firstSys))
+      const fallbackSys = (claudePayloads[1]?.messages as Array<{ content: unknown }>)[0]?.content
+      assert.equal(typeof fallbackSys, 'string')
+
+      // 3. Gemini sends stream_options only (no prompt_cache_key / cache_control) and emits cached usage
+      let geminiPayload: Record<string, unknown> | undefined
+      globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+        geminiPayload = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        return new Response(
+          'data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}\n\n'
+          + 'data: {"choices":[],"usage":{"prompt_tokens":30000,"completion_tokens":500,"total_tokens":30500,"prompt_tokens_details":{"cached_tokens":24000}}}\n\n'
+          + 'data: [DONE]\n\n',
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+        )
+      }) as typeof fetch
+
+      const geminiChunks = []
+      for await (const ch of adapter.stream({
+        provider: 'yycode-gemini',
+        model: 'gemini-4-neon',
+        sessionId: 'sess-gem' as never,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      })) {
+        geminiChunks.push(ch)
+      }
+      assert.deepEqual(geminiPayload?.stream_options, { include_usage: true })
+      assert.equal('prompt_cache_key' in (geminiPayload ?? {}), false)
+      assert.equal(typeof (geminiPayload?.messages as Array<{ content: unknown }>)[0]?.content, 'string')
+      const usageChunk = geminiChunks.find((c) => c.type === 'usage')
+      assert.deepEqual(usageChunk, {
+        type: 'usage',
+        usage: {
+          inputTokens: 6000,
+          outputTokens: 500,
+          totalTokens: 30500,
+          cacheReadTokens: 24000,
+        },
+      })
+    } finally {
+      globalThis.fetch = origFetch
+    }
   })
 })
